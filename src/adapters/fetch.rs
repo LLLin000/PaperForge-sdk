@@ -734,13 +734,19 @@ fn fetch_failure_error(result: &Value, status: &str) -> ErrorInfo {
     let code = match status {
         "NOT_ENTITLED" => "not_entitled",
         "NEEDS_LOGIN" | "MANUAL_REQUIRED" | "MANUAL_TIMEOUT" | "CHALLENGE" => "manual_required",
+        "NO_OA_VERSION" => "no_oa_version",
+        "BLOCKED_BY_HOST" => "blocked_by_host",
         "RATE_LIMITED" => "rate_limited",
         "TIMEOUT" => "timeout",
         "NETWORK_ERROR" => "network_error",
         "VERIFY_REJECTED" => "verification_failed",
+        "UNSUPPORTED" => "unsupported",
         _ => "provider_error",
     };
-    let retryable = matches!(code, "rate_limited" | "timeout" | "network_error");
+    let retryable = matches!(
+        code,
+        "blocked_by_host" | "rate_limited" | "timeout" | "network_error"
+    );
     let message = result
         .get("message")
         .and_then(Value::as_str)
@@ -751,10 +757,18 @@ fn fetch_failure_error(result: &Value, status: &str) -> ErrorInfo {
     for key in [
         "doi",
         "pmid",
+        "pmcid",
+        "arxiv_id",
+        "input",
         "status",
+        "source",
         "next_action",
         "manual_action",
         "manual_download",
+        "telemetry",
+        "source_failures",
+        "attempts",
+        "agent_hint",
     ] {
         if let Some(value) = result.get(key) {
             details.insert(key.to_string(), value.clone());
@@ -1010,5 +1024,48 @@ fn render_artifact(path: &Path, payload: &Map<String, Value>) -> Result<Artifact
         })
     } else {
         artifact_for_file("generated_pdf", path, "application/pdf", metadata)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fetch_failure_error;
+    use serde_json::json;
+
+    #[test]
+    fn maps_all_fetch_failure_statuses() {
+        let cases = [
+            ("NOT_ENTITLED", "not_entitled", false),
+            ("NEEDS_LOGIN", "manual_required", false),
+            ("MANUAL_REQUIRED", "manual_required", false),
+            ("MANUAL_TIMEOUT", "manual_required", false),
+            ("CHALLENGE", "manual_required", false),
+            ("NO_OA_VERSION", "no_oa_version", false),
+            ("BLOCKED_BY_HOST", "blocked_by_host", true),
+            ("RATE_LIMITED", "rate_limited", true),
+            ("TIMEOUT", "timeout", true),
+            ("NETWORK_ERROR", "network_error", true),
+            ("VERIFY_REJECTED", "verification_failed", false),
+            ("UNSUPPORTED", "unsupported", false),
+            ("SOMETHING_NEW", "provider_error", false),
+        ];
+        for (status, expected_code, retryable) in cases {
+            let result = json!({
+                "doi": "10.1000/test",
+                "status": status,
+                "message": "failed",
+                "manual_download": {"reason_kind": "login_required"},
+                "telemetry": {"latency_ms": 12},
+            });
+            let error = fetch_failure_error(&result, status);
+            assert_eq!(error.code, expected_code, "status {status}");
+            assert_eq!(error.retryable, retryable, "status {status}");
+            assert_eq!(error.details["doi"], json!("10.1000/test"));
+            assert_eq!(
+                error.details["manual_download"]["reason_kind"],
+                json!("login_required")
+            );
+            assert_eq!(error.details["telemetry"]["latency_ms"], json!(12));
+        }
     }
 }

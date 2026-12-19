@@ -2,12 +2,12 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/protocol-0.1.0-blue.svg)](docs/protocol.md)
-[![SDK](https://img.shields.io/badge/sdk-0.1.0-green.svg)](Cargo.toml)
+[![SDK](https://img.shields.io/badge/sdk-0.1.1-green.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产物、错误与能力发现协议。
 
-- SDK 版本：`0.1.0`
+- SDK 版本：`0.1.1`
 - 协议版本：`0.1.0`
 - 工具版本独立：`ocr` / `trans` / `fetch` 各自上报自己的版本
 - 不依赖 OCR、PDF、翻译、网络库；只依赖 `serde` / `serde_json` / `sha2` / `hex` / `thiserror`
@@ -20,7 +20,7 @@ PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产�
 
 ```toml
 [dependencies]
-paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.0" }
+paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.1" }
 ```
 
 本地开发：
@@ -182,3 +182,11 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 测试中包含一个跨平台假工具（`tests/fixtures/fake_pfsdk_tool.py`）覆盖 OCR/翻译/获取的流式事件、产物、错误和取消；真实工具手动集成测试见验证记录。
+
+真实 `paperforge-fetch` 二进制的契约测试可按需运行（未设置环境变量时自动跳过，因此普通 CI 不依赖本地构建产物）：
+
+```bash
+PAPERFORGE_FETCH_BIN=/path/to/paperforge-fetch cargo test --test real_fetch_contract
+```
+
+该测试在 fresh data directory 下验证 `--version`/capability、`fetch.doctor`、`fetch.render_pdf` 和产物提取。

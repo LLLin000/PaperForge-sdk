@@ -246,19 +246,40 @@ Options: `dry_run`, `browser`, `interactive`, `manual_timeout_secs`, `ensure_pdf
 `filename_template`, `report_dir`, `zotero_attach`, `collection`, `institution`,
 `use_daemon`, `daemon_addr`.
 
-Each stdout JSON line emits a `fetch` progress event and is collected into
-`metadata.results`. Artifacts are extracted from result `artifact` and `format_info`
-(`source_pdf`/`source_document`, `generated_pdf`, `canonical_json`, `markdown`,
-`supplementary`).
+ Each stdout JSON line emits a `fetch` progress event and is collected into
+ `metadata.results`. Artifacts are extracted from result `artifact` and `format_info`
+ (`source_pdf`/`source_document`, `generated_pdf`, `canonical_json`, `markdown`,
+ `supplementary`).
+
+Result fields carried into `metadata.results` / error `details` include:
+`doi`, `pmid`, `pmcid`, `arxiv_id`, `input`, `status`, `message`, `source`,
+`attempts`, `telemetry`, `manual_action`, `manual_download`, `source_failures`,
+`agent_hint`, and `format_info` (`original_format`, `pdf_origin`, `synthesized_pdf_path`,
+`canonical_json_path`, `fulltext_md_path`, `si_paths`, `paperforge_ready`).
 
 Status:
 - all results in success statuses → `succeeded`
 - mix of success/failure → `partial`
-- no success → `failed` (error mapped from fetch status, e.g. `not_entitled`)
+- no success → `failed` (error mapped from fetch status; see below)
 - no results → `failed` (`provider_error`)
 
 Success statuses: `FOUND_LOCAL`, `FETCHED_OA`, `FETCHED_TDM`, `FETCHED_INSTITUTION`,
 `FETCHED_BROWSER`.
+
+Failure mapping for the first failed result:
+- `NOT_ENTITLED` → `not_entitled`
+- `NEEDS_LOGIN`, `MANUAL_REQUIRED`, `MANUAL_TIMEOUT`, `CHALLENGE` → `manual_required`
+- `NO_OA_VERSION` → `no_oa_version`
+- `BLOCKED_BY_HOST` → `blocked_by_host` (retryable)
+- `RATE_LIMITED` → `rate_limited` (retryable)
+- `TIMEOUT` → `timeout` (retryable)
+- `NETWORK_ERROR` → `network_error` (retryable)
+- `VERIFY_REJECTED` → `verification_failed`
+- `UNSUPPORTED` → `unsupported`
+- any other status → `provider_error`
+When present, `manual_download.summary` is also exposed as `error.remediation`.
+`manual_download` is intentionally retained even for failed results so a host/agent can
+show the user the exact next step.
 
 #### `fetch.render_pdf`
 
