@@ -159,6 +159,10 @@ let result = PaperForgeClient::new().run(
 
 - [docs/protocol.md](docs/protocol.md) — 完整协议、操作、事件、错误、产物角色和兼容规则
 - [protocol/paperforge-protocol-0.1.0.schema.json](protocol/paperforge-protocol-0.1.0.schema.json) — JSON Schema 2020-12
+- 工具侧契约（后续开发必须遵守）：
+  - [PaperForge-ocr/docs/SDK.md](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/SDK.md)
+  - [PaperForge-trans/docs/SDK.md](https://github.com/LLLin000/PaperForge-trans/blob/main/docs/SDK.md)
+  - [PaperForge-fetch/docs/SDK.md](https://github.com/LLLin000/paperforge-fetch/blob/main/docs/SDK.md)
 
 ## 为什么是 Rust + CLI 边界
 
