@@ -1,6 +1,6 @@
 [package]
 name = "paperforge-sdk"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.75"
 description = "Independent Rust SDK and protocol client for PaperForge-ocr, PaperForge-trans, and PaperForge-fetch"
