@@ -69,6 +69,7 @@ impl TransAdapter {
         let target_lang = opt_string(&request.options, "target_lang")?;
         let ocr_provider = opt_string(&request.options, "ocr_provider")?;
         let ocr_token = opt_string(&request.options, "ocr_token")?;
+        let api_key = opt_string(&request.options, "api_key")?;
         let ocr_config = opt_object(&request.options, "ocr_provider_config")?;
         let bundle_dir = opt_string(&request.options, "bundle_dir")?.map(PathBuf::from);
         let layout_only = opt_bool(&request.options, "layout_only")?.unwrap_or(false);
@@ -86,6 +87,11 @@ impl TransAdapter {
         };
 
         let mut envs: Vec<(String, String)> = Vec::new();
+        if let Some(key) = api_key.as_deref() {
+            if !key.is_empty() {
+                envs.push(("PAPERFORGE_TRANS_API_KEY".to_string(), key.to_string()));
+            }
+        }
         if let Some(token) = ocr_token.as_deref() {
             let provider = ocr_provider
                 .as_deref()
@@ -168,9 +174,6 @@ impl TransAdapter {
         }
         if let Some(value) = opt_string(&request.options, "model")? {
             command.arg("--model").arg(value);
-        }
-        if let Some(value) = opt_string(&request.options, "api_key")? {
-            command.arg("--api-key").arg(value);
         }
         if let Some(value) = opt_string(&request.options, "config_path")? {
             command.arg("--config").arg(value);
@@ -281,8 +284,12 @@ impl TransAdapter {
             "output_dir".to_string(),
             Value::String(output_dir.to_string_lossy().into_owned()),
         );
-        let effective_bundle = bundle_dir
-            .clone()
+        let effective_bundle = translation_obj
+            .get("bundle_dir")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| bundle_dir.clone())
             .unwrap_or_else(|| output_dir.join("ocr_bundle"));
         metadata.insert(
             "bundle_dir".to_string(),

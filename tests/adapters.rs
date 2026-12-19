@@ -202,6 +202,34 @@ fn trans_translate_returns_artifacts_events_and_metrics() {
 }
 
 #[test]
+fn trans_passes_api_key_via_env_and_uses_result_bundle_dir() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping trans secret/bundle test");
+        return;
+    };
+    let temp = TempDir::new("trans-secret-bundle");
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let output_dir = temp.0.join("out");
+    let bundle_dir = temp.0.join("actual_bundle");
+    let request = ToolRequest::trans_translate(&pdf, &output_dir)
+        .option("provider", "mock")
+        .option("api_key", "sdk-secret-test")
+        .option("bundle_dir", bundle_dir.to_string_lossy().into_owned());
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_SUCCEEDED, "{:?}", result.error);
+    let expected_bundle = bundle_dir.to_string_lossy().into_owned();
+    assert_eq!(
+        result.metadata["bundle_dir"].as_str(),
+        Some(expected_bundle.as_str())
+    );
+    assert_eq!(
+        std::fs::read_to_string(output_dir.join("env_api_key.txt")).unwrap(),
+        "sdk-secret-test"
+    );
+}
+
+#[test]
 fn fetch_search_can_write_search_results_artifact() {
     let Some(client) = fake_client() else {
         eprintln!("python not available; skipping fetch search test");

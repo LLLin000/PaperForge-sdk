@@ -46,7 +46,7 @@ use paperforge_sdk::{ClientConfig, PaperForgeClient, ToolCommand};
 
 let config = ClientConfig::new()
     .with_ocr_binary("D:/tools/paperforge-ocr.exe")
-    .with_trans_command(ToolCommand::new("python").with_arg("-m").with_arg("paperforge_trans.cli"))
+    .with_trans_command(ToolCommand::new("paperforge-trans"))
     .with_fetch_binary("D:/tools/paperforge-fetch.exe");
 let client = PaperForgeClient::with_config(config);
 ```
@@ -166,7 +166,7 @@ let result = PaperForgeClient::new().run(
 
 ## 为什么是 Rust + CLI 边界
 
-PaperForge 系列已经跨语言：`fetch` 是 Rust，`ocr` / `trans` 是 Python。SDK 独立成 Rust crate，并通过 CLI/JSON 协议接入：
+PaperForge 系列已经跨语言：`fetch` / `trans` 是 Rust，`ocr` 是 Python（以冻结 sidecar 随发行包分发）。SDK 独立成 Rust crate，并通过 CLI/JSON 协议接入：
 
 1. **兼容性最强**：不绑定 Python ABI，不要求重新编译工具；通过仓库外二进制即可组合。
 2. **性能足够好**：SDK 只做流式 JSONL 解析和子进程编排；OCR/翻译/下载的时间几乎全在工具与模型上，避免额外复制大 IR/PDF 数据。

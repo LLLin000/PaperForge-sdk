@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -101,8 +102,15 @@ def trans(args: list[str]) -> int:
         print("unknown trans command", file=sys.stderr)
         return 2
     pdf = Path(args[1])
+    if arg_value(args, "--api-key") is not None:
+        print("--api-key must not be passed in argv; use PAPERFORGE_TRANS_API_KEY", file=sys.stderr)
+        return 2
     output_dir = Path(arg_value(args, "--output", ".") or ".")
     output_dir.mkdir(parents=True, exist_ok=True)
+    bundle_dir = arg_value(args, "--bundle") or str(output_dir / "ocr_bundle")
+    (output_dir / "env_api_key.txt").write_text(
+        os.environ.get("PAPERFORGE_TRANS_API_KEY", ""), encoding="utf-8"
+    )
     layout_only = has_flag(args, "--layout-only")
     no_preview = has_flag(args, "--no-preview")
     emit({"event": "ocr_start", "provider": "fake", "bundle_dir": str(output_dir / "ocr_bundle")})
@@ -126,6 +134,7 @@ def trans(args: list[str]) -> int:
         "schema_version": "0.1.0",
         "doc_id": "fake-doc",
         "source_pdf": str(pdf),
+        "bundle_dir": bundle_dir,
         "source_lang": arg_value(args, "--from", "en"),
         "target_lang": arg_value(args, "--to", "zh"),
         "provider": "mock",

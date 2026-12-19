@@ -204,7 +204,8 @@ Output: `output_dir` (required).
 
 Options:
 - `provider`: `openai` | `ollama` | `mock` (passed to CLI)
-- `base_url`, `model`, `api_key`, `config_path`
+- `base_url`, `model`, `config_path`
+- `api_key` (injected into child environment `PAPERFORGE_TRANS_API_KEY`, never placed in argv or persisted by SDK)
 - `ocr_provider`, `ocr_provider_config` (JSON object)
 - `ocr_token` (requires `ocr_provider`; injected into child env, never persisted by SDK)
 - `source_lang`, `target_lang`
@@ -214,7 +215,9 @@ Options:
 - `layout_only`, `preview`, `preview_pages`
 
 Artifacts: `translated_pdf`, `layout_json`, `translation_json`, `preview_png` (per page),
-`document_bundle` when a bundle is present.
+`document_bundle` when a bundle is present. `metadata.bundle_dir` comes from the actual
+`bundle_dir` field in `translation.json` when present (auto-OCR may rename the default
+bundle directory to `ocr_bundle_<hash>`), falling back to the requested bundle/output path.
 Warnings come from `translation.json` and `overflow`. If `translated.pdf` is missing
 while not in `layout_only`, status is `partial`.
 
