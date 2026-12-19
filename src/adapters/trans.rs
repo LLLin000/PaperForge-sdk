@@ -1,0 +1,448 @@
+//! PaperForge-trans adapter. Invokes the existing `paperforge-trans` CLI and consumes its JSONL events.
+
+use serde_json::{Map, Value};
+use std::fs;
+use std::path::PathBuf;
+
+use super::{probe_tool, process_failure, value_string_list, Adapter};
+use crate::artifacts::{artifact_for_dir, artifact_for_existing};
+use crate::context::RunContext;
+use crate::error::SdkError;
+use crate::models::{
+    Artifact, RunResult, ToolCapability, ToolRequest, EVENT_STATE_DONE, EVENT_STATE_PROGRESS,
+    EVENT_STATE_STARTED, STATUS_PARTIAL, STATUS_SUCCEEDED,
+};
+use crate::options::{input_path, opt_bool, opt_object, opt_page_list, opt_string, reject_unknown};
+use crate::process::{run_process, ToolCommand};
+
+const TRANS_OPERATIONS: &[&str] = &["trans.translate"];
+const TRANS_OPTIONS: &[&str] = &[
+    "provider",
+    "base_url",
+    "model",
+    "api_key",
+    "config_path",
+    "ocr_provider",
+    "ocr_provider_config",
+    "ocr_token",
+    "source_lang",
+    "target_lang",
+    "bundle_dir",
+    "glossary",
+    "font_path",
+    "font",
+    "layout_only",
+    "preview",
+    "preview_pages",
+];
+
+pub(crate) struct TransAdapter {
+    command: ToolCommand,
+}
+
+impl TransAdapter {
+    pub(crate) fn new(command: ToolCommand) -> Self {
+        Self { command }
+    }
+
+    fn run_translate(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, TRANS_OPTIONS, "trans.translate")?;
+        let pdf = input_path(&request.input, &["path", "pdf"])?
+            .ok_or_else(|| SdkError::invalid("trans.translate requires input.path"))?;
+        if !pdf.is_file() {
+            return Err(SdkError::not_found(format!(
+                "PDF file not found: {}",
+                pdf.display()
+            )));
+        }
+        let output_dir = request
+            .output_dir
+            .clone()
+            .ok_or_else(|| SdkError::invalid("trans.translate requires output_dir"))?;
+        fs::create_dir_all(&output_dir)?;
+
+        let source_lang = opt_string(&request.options, "source_lang")?;
+        let target_lang = opt_string(&request.options, "target_lang")?;
+        let ocr_provider = opt_string(&request.options, "ocr_provider")?;
+        let ocr_token = opt_string(&request.options, "ocr_token")?;
+        let ocr_config = opt_object(&request.options, "ocr_provider_config")?;
+        let bundle_dir = opt_string(&request.options, "bundle_dir")?.map(PathBuf::from);
+        let layout_only = opt_bool(&request.options, "layout_only")?.unwrap_or(false);
+        let preview = opt_bool(&request.options, "preview")?;
+        let preview_pages = opt_page_list(&request.options, "preview_pages")?;
+        let font_path = match (
+            opt_string(&request.options, "font_path")?,
+            opt_string(&request.options, "font")?,
+        ) {
+            (Some(first), Some(second)) if first != second => {
+                return Err(SdkError::invalid("pass only one of `font_path` or `font`"));
+            }
+            (Some(path), _) | (_, Some(path)) => Some(PathBuf::from(path)),
+            (None, None) => None,
+        };
+
+        let mut envs: Vec<(String, String)> = Vec::new();
+        if let Some(token) = ocr_token.as_deref() {
+            let provider = ocr_provider
+                .as_deref()
+                .ok_or_else(|| SdkError::invalid("option `ocr_token` requires `ocr_provider`"))?;
+            match provider {
+                "paddleocr" => {
+                    envs.push(("PADDLEOCR_ACCESS_TOKEN".to_string(), token.to_string()));
+                    envs.push(("PADDLEOCR_API_TOKEN".to_string(), token.to_string()));
+                }
+                "mineru-api" => {
+                    envs.push(("MINERU_API_KEY".to_string(), token.to_string()));
+                }
+                other => {
+                    return Err(SdkError::invalid(format!(
+                        "option `ocr_token` is not used by ocr_provider `{other}`"
+                    )));
+                }
+            }
+        }
+
+        let glossary_path = match request.options.get("glossary") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => {
+                let path = PathBuf::from(path);
+                if !path.is_file() {
+                    return Err(SdkError::not_found(format!(
+                        "glossary file not found: {}",
+                        path.display()
+                    )));
+                }
+                Some((path, None))
+            }
+            Some(Value::Object(object)) => {
+                let path = temp_glossary_path(&ctx.job_id);
+                fs::write(&path, serde_json::to_string(object)?)?;
+                let guard = TempFileGuard(path.clone());
+                Some((path, Some(guard)))
+            }
+            Some(_) => {
+                return Err(SdkError::invalid(
+                    "option `glossary` must be a path string or a JSON object",
+                ));
+            }
+        };
+
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("trans.translate".to_string()),
+        );
+        started.insert(
+            "pdf".to_string(),
+            Value::String(pdf.to_string_lossy().into_owned()),
+        );
+        started.insert(
+            "output_dir".to_string(),
+            Value::String(output_dir.to_string_lossy().into_owned()),
+        );
+        if let Some(lang) = source_lang.as_deref() {
+            started.insert("source_lang".to_string(), Value::String(lang.to_string()));
+        }
+        if let Some(lang) = target_lang.as_deref() {
+            started.insert("target_lang".to_string(), Value::String(lang.to_string()));
+        }
+        ctx.emit("translate", EVENT_STATE_STARTED, started);
+
+        let mut command = self.command.command();
+        command
+            .arg("translate")
+            .arg(&pdf)
+            .arg("--output")
+            .arg(&output_dir)
+            .arg("--events")
+            .arg("--cancel-stdin");
+        if let Some(value) = opt_string(&request.options, "provider")? {
+            command.arg("--provider").arg(value);
+        }
+        if let Some(value) = opt_string(&request.options, "base_url")? {
+            command.arg("--base-url").arg(value);
+        }
+        if let Some(value) = opt_string(&request.options, "model")? {
+            command.arg("--model").arg(value);
+        }
+        if let Some(value) = opt_string(&request.options, "api_key")? {
+            command.arg("--api-key").arg(value);
+        }
+        if let Some(value) = opt_string(&request.options, "config_path")? {
+            command.arg("--config").arg(value);
+        }
+        if let Some(provider) = ocr_provider.as_deref() {
+            command.arg("--ocr-provider").arg(provider);
+        }
+        if let Some(config) = ocr_config {
+            command
+                .arg("--ocr-config")
+                .arg(Value::Object(config.clone()).to_string());
+        }
+        if let Some(lang) = source_lang.as_deref() {
+            command.arg("--from").arg(lang);
+        }
+        if let Some(lang) = target_lang.as_deref() {
+            command.arg("--to").arg(lang);
+        }
+        if let Some(bundle) = bundle_dir.as_deref() {
+            command.arg("--bundle").arg(bundle);
+        }
+        if let Some((path, _guard)) = glossary_path.as_ref() {
+            command.arg("--glossary").arg(path);
+        }
+        if let Some(font) = font_path.as_deref() {
+            command.arg("--font").arg(font);
+        }
+        if layout_only {
+            command.arg("--layout-only");
+        }
+        if preview == Some(false) {
+            command.arg("--no-preview");
+        }
+        if let Some(pages) = preview_pages.as_ref() {
+            command.arg("--preview-pages").arg(
+                pages
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+
+        let mut unparsed_lines: Vec<String> = Vec::new();
+        let cancel = ctx.cancel.clone();
+        let timeout = ctx.timeout;
+        let output = {
+            let emitter = &mut ctx.emitter;
+            let mut on_line = |line: &str| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(object)) => {
+                        if let Some(event_name) = object.get("event").and_then(Value::as_str) {
+                            let (stage, state) = map_trans_event(event_name);
+                            emitter.emit(stage, state, object);
+                        } else {
+                            unparsed_lines.push(trimmed.to_string());
+                        }
+                    }
+                    _ => unparsed_lines.push(trimmed.to_string()),
+                }
+            };
+            run_process(&mut command, cancel, timeout, true, &envs, &mut on_line)?
+        };
+
+        if output.cancelled || output.returncode == Some(130) {
+            return Err(SdkError::Cancelled("trans.translate cancelled".to_string()));
+        }
+        if output.timed_out {
+            return Err(SdkError::Timeout("trans.translate timed out".to_string()));
+        }
+        if output.returncode != Some(0) {
+            return Err(process_failure("trans.translate", output));
+        }
+
+        let translation_path = output_dir.join("translation.json");
+        let translation_text = fs::read_to_string(&translation_path).map_err(|error| {
+            SdkError::internal(format!(
+                "trans.translate succeeded but could not read {}: {error}",
+                translation_path.display()
+            ))
+        })?;
+        let translation: Value = serde_json::from_str(&translation_text)?;
+        let translation_obj = translation
+            .as_object()
+            .ok_or_else(|| SdkError::internal("translation.json must be a JSON object"))?;
+
+        let mut metadata = Map::new();
+        for key in [
+            "schema_version",
+            "doc_id",
+            "source_pdf",
+            "source_lang",
+            "target_lang",
+            "provider",
+            "layout_scale",
+            "extension_pages",
+            "overflow",
+        ] {
+            if let Some(value) = translation_obj.get(key) {
+                metadata.insert(key.to_string(), value.clone());
+            }
+        }
+        metadata.insert(
+            "output_dir".to_string(),
+            Value::String(output_dir.to_string_lossy().into_owned()),
+        );
+        let effective_bundle = bundle_dir
+            .clone()
+            .unwrap_or_else(|| output_dir.join("ocr_bundle"));
+        metadata.insert(
+            "bundle_dir".to_string(),
+            Value::String(effective_bundle.to_string_lossy().into_owned()),
+        );
+
+        let mut warnings = value_string_list(translation_obj.get("warnings"));
+        warnings.extend(
+            unparsed_lines
+                .into_iter()
+                .map(|line| format!("unparsed stdout: {line}")),
+        );
+        let overflow = translation_obj
+            .get("overflow")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if overflow {
+            warnings.push("Typesetting overflow detected; inspect translation.json".to_string());
+        }
+
+        let mut artifacts: Vec<Artifact> = Vec::new();
+        let translated_pdf = output_dir.join("translated.pdf");
+        if let Some(artifact) =
+            artifact_for_existing("translated_pdf", &translated_pdf, "application/pdf")?
+        {
+            artifacts.push(artifact);
+        }
+        if let Some(artifact) = artifact_for_existing(
+            "layout_json",
+            &output_dir.join("layout.json"),
+            "application/json",
+        )? {
+            artifacts.push(artifact);
+        }
+        if let Some(artifact) =
+            artifact_for_existing("translation_json", &translation_path, "application/json")?
+        {
+            artifacts.push(artifact);
+        }
+        let previews_dir = output_dir.join("previews");
+        if previews_dir.is_dir() {
+            let mut previews: Vec<PathBuf> = fs::read_dir(&previews_dir)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                })
+                .collect();
+            previews.sort();
+            for path in previews {
+                if let Some(artifact) = artifact_for_existing("preview_png", &path, "image/png")? {
+                    artifacts.push(artifact);
+                }
+            }
+        }
+        if effective_bundle.join("bundle.manifest.json").is_file() {
+            artifacts.push(artifact_for_dir(
+                "document_bundle",
+                &effective_bundle,
+                Map::new(),
+            )?);
+        }
+
+        let mut status = STATUS_SUCCEEDED.to_string();
+        if !layout_only && !translated_pdf.is_file() {
+            status = STATUS_PARTIAL.to_string();
+            warnings.push("translated.pdf was not produced".to_string());
+        }
+
+        let mut metrics = Map::new();
+        if let Some(performance) = translation_obj
+            .get("performance")
+            .and_then(Value::as_object)
+        {
+            if let Some(total) = performance.get("total_ms") {
+                metrics.insert("tool_total_ms".to_string(), total.clone());
+            }
+            if let Some(stages) = performance.get("stages") {
+                metrics.insert("stages".to_string(), stages.clone());
+            }
+        }
+
+        let mut done = Map::new();
+        for key in [
+            "doc_id",
+            "source_lang",
+            "target_lang",
+            "provider",
+            "extension_pages",
+        ] {
+            if let Some(value) = translation_obj.get(key) {
+                done.insert(key.to_string(), value.clone());
+            }
+        }
+        done.insert(
+            "translated_pdf".to_string(),
+            Value::String(translated_pdf.to_string_lossy().into_owned()),
+        );
+        ctx.emit("translate", EVENT_STATE_DONE, done);
+
+        Ok(ctx.finish(&status, artifacts, metrics, warnings, None, metadata))
+    }
+}
+
+impl Adapter for TransAdapter {
+    fn capability(&self) -> ToolCapability {
+        probe_tool("trans", &self.command, TRANS_OPERATIONS)
+    }
+
+    fn run(&self, request: &ToolRequest, ctx: &mut RunContext<'_>) -> Result<RunResult, SdkError> {
+        match request.operation.as_str() {
+            "trans.translate" => self.run_translate(request, ctx),
+            other => Err(SdkError::invalid(format!(
+                "unsupported operation `{other}` for trans (expected trans.translate)"
+            ))),
+        }
+    }
+}
+
+fn map_trans_event(event: &str) -> (&'static str, &'static str) {
+    match event {
+        "ocr_start" => ("ocr", EVENT_STATE_STARTED),
+        "ocr_progress" => ("ocr", EVENT_STATE_PROGRESS),
+        "ocr_done" => ("ocr", EVENT_STATE_DONE),
+        "layout_done" => ("layout", EVENT_STATE_DONE),
+        "translate_start" => ("translate", EVENT_STATE_STARTED),
+        "translate_progress" => ("translate", EVENT_STATE_PROGRESS),
+        "translate_done" | "translated" => ("translate", EVENT_STATE_DONE),
+        "typeset_done" => ("typeset", EVENT_STATE_DONE),
+        "composed" => ("compose", EVENT_STATE_DONE),
+        "previews_done" => ("preview", EVENT_STATE_DONE),
+        "artifacts_written" => ("artifacts", EVENT_STATE_DONE),
+        "cancelled" => ("run", crate::models::EVENT_STATE_CANCELLED),
+        _ => ("tool", EVENT_STATE_PROGRESS),
+    }
+}
+
+fn temp_glossary_path(job_id: &str) -> PathBuf {
+    let safe_id: String = job_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .collect();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "paperforge-sdk-glossary-{}-{}-{}.json",
+        std::process::id(),
+        if safe_id.is_empty() { "job" } else { &safe_id },
+        nanos
+    ))
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}

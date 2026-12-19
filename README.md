@@ -1,0 +1,180 @@
+# PaperForge SDK
+
+[![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](Cargo.toml)
+[![Protocol](https://img.shields.io/badge/protocol-0.1.0-blue.svg)](docs/protocol.md)
+[![SDK](https://img.shields.io/badge/sdk-0.1.0-green.svg)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产物、错误与能力发现协议。
+
+- SDK 版本：`0.1.0`
+- 协议版本：`0.1.0`
+- 工具版本独立：`ocr` / `trans` / `fetch` 各自上报自己的版本
+- 不依赖 OCR、PDF、翻译、网络库；只依赖 `serde` / `serde_json` / `sha2` / `hex` / `thiserror`
+- 现有工具**零改动**即可接入：通过它们的稳定 CLI/JSON 边界调用
+- 支持流式事件回调、JSONL 事件文件、超时、取消、结构化错误、产物 SHA-256
+
+## 安装
+
+尚未发布 crates.io 前，使用 Git 依赖：
+
+```toml
+[dependencies]
+paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.0" }
+```
+
+本地开发：
+
+```toml
+paperforge-sdk = { path = "../PaperForge-sdk" }
+```
+
+## 工具要求
+
+SDK 本身不打包工具；按需安装/配置：
+
+| Tool | 默认命令 | 版本来源 | 覆盖环境变量 |
+|---|---|---|---|
+| OCR | `paperforge-ocr` | `paperforge-ocr --version` | `PAPERFORGE_OCR_BIN` |
+| 翻译 | `paperforge-trans` | `paperforge-trans --version` | `PAPERFORGE_TRANS_BIN` |
+| 文献获取 | `paperforge-fetch` | `paperforge-fetch --version` | `PAPERFORGE_FETCH_BIN` |
+
+也可以完全绕过 PATH，通过 `ClientConfig` 指定路径或 `ToolCommand`（例如 `python -m`）：
+
+```rust
+use paperforge_sdk::{ClientConfig, PaperForgeClient, ToolCommand};
+
+let config = ClientConfig::new()
+    .with_ocr_binary("D:/tools/paperforge-ocr.exe")
+    .with_trans_command(ToolCommand::new("python").with_arg("-m").with_arg("paperforge_trans.cli"))
+    .with_fetch_binary("D:/tools/paperforge-fetch.exe");
+let client = PaperForgeClient::with_config(config);
+```
+
+## 快速开始
+
+```rust
+use paperforge_sdk::{PaperForgeClient, RunOptions, ToolRequest};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = PaperForgeClient::new();
+
+    for (name, cap) in client.capabilities() {
+        println!(
+            "{name}: version={} available={} operations={:?}",
+            cap.tool_version, cap.available, cap.operations
+        );
+    }
+
+    let mut on_event = |event: &paperforge_sdk::Event| {
+        eprintln!(
+            "[{}:{:?}] {} {}",
+            event.tool, event.state, event.stage, event.seq
+        );
+    };
+
+    let ocr = client
+        .run(
+            &ToolRequest::ocr_parse("paper.pdf", "out/ocr_bundle")
+                .option("provider", "paddleocr"),
+            RunOptions::default().on_event(&mut on_event),
+        )
+        .raise_for_status()?;
+
+    let bundle = ocr.artifact("document_bundle").unwrap();
+
+    let translated = client
+        .run(
+            &ToolRequest::trans_translate("paper.pdf", "out/translated")
+                .option("bundle_dir", bundle.path.to_string_lossy().into_owned())
+                .option("source_lang", "en")
+                .option("target_lang", "zh"),
+            RunOptions::default().on_event(&mut on_event),
+        )
+        .raise_for_status()?;
+
+    let pdf = translated.artifact("translated_pdf").unwrap();
+    println!("translated: {}", pdf.path.display());
+    Ok(())
+}
+```
+
+失败不会通过 panic 隐藏：`client.run` 始终返回协议 `RunResult`；需要异常风格时调用 `.raise_for_status()?`（`partial` 视为成功返回）。
+
+## 直接组合示例
+
+```rust
+use paperforge_sdk::{PaperForgeClient, RunOptions, ToolRequest};
+
+let client = PaperForgeClient::new();
+
+// 1) 获取论文
+let fetched = client.run(
+    &ToolRequest::fetch_fetch(&["10.1000/example".to_string()], "out/fetch"),
+    RunOptions::default(),
+).raise_for_status()?;
+
+// 2) OCR 解析并复用 bundle
+let ocr = client.run(
+    &ToolRequest::ocr_parse("out/fetch/paper.pdf", "out/ocr"),
+    RunOptions::default(),
+).raise_for_status()?;
+let bundle = ocr.artifact("document_bundle").unwrap();
+
+// 3) 翻译（显式复用 OCR 产物）
+let translated = client.run(
+    &ToolRequest::trans_translate("out/fetch/paper.pdf", "out/translated")
+        .option("bundle_dir", bundle.path.to_string_lossy().into_owned()),
+    RunOptions::default(),
+).raise_for_status()?;
+```
+
+## 事件、取消、超时
+
+```rust
+use paperforge_sdk::{PaperForgeClient, RunOptions, ToolRequest};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+let cancel = Arc::new(AtomicBool::new(false));
+let flag = cancel.clone();
+std::thread::spawn(move || {
+    std::thread::sleep(Duration::from_secs(30));
+    flag.store(true, Ordering::Relaxed);
+});
+
+let result = PaperForgeClient::new().run(
+    &ToolRequest::trans_translate("paper.pdf", "out"),
+    RunOptions::default()
+        .cancel(cancel)
+        .timeout(Duration::from_secs(600))
+        .event_file("out/events.jsonl"),
+);
+```
+
+事件顺序号单调递增；`event_file` 写 JSONL。翻译工具通过 `--cancel-stdin` 优雅取消，其余工具在超时/取消时终止子进程。
+
+## 协议文档与 Schema
+
+- [docs/protocol.md](docs/protocol.md) — 完整协议、操作、事件、错误、产物角色和兼容规则
+- [protocol/paperforge-protocol-0.1.0.schema.json](protocol/paperforge-protocol-0.1.0.schema.json) — JSON Schema 2020-12
+
+## 为什么是 Rust + CLI 边界
+
+PaperForge 系列已经跨语言：`fetch` 是 Rust，`ocr` / `trans` 是 Python。SDK 独立成 Rust crate，并通过 CLI/JSON 协议接入：
+
+1. **兼容性最强**：不绑定 Python ABI，不要求重新编译工具；通过仓库外二进制即可组合。
+2. **性能足够好**：SDK 只做流式 JSONL 解析和子进程编排；OCR/翻译/下载的时间几乎全在工具与模型上，避免额外复制大 IR/PDF 数据。
+3. **改动最小**：不修改三个工具的核心代码与数据模型，只消费它们已经承诺的 CLI/JSON 输出。
+4. **其他语言可用**：协议是语言无关的 JSON/JSONL；未来 Rust 之外的工具/宿主直接实现同一协议即可。
+
+## 开发与验证
+
+```bash
+cargo fmt --check
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+测试中包含一个跨平台假工具（`tests/fixtures/fake_pfsdk_tool.py`）覆盖 OCR/翻译/获取的流式事件、产物、错误和取消；真实工具手动集成测试见验证记录。

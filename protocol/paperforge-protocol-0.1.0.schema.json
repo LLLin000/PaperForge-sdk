@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/LLLin000/PaperForge-sdk/protocol/0.1.0/schema.json",
+  "title": "PaperForge SDK Protocol 0.1.0",
+  "description": "Language-neutral protocol envelope for PaperForge-ocr, PaperForge-trans, and PaperForge-fetch.",
+  "type": "object",
+  "$defs": {
+    "protocolVersion": {
+      "type": "string",
+      "const": "0.1.0"
+    },
+    "artifact": {
+      "type": "object",
+      "required": ["role", "path", "media_type"],
+      "properties": {
+        "role": {"type": "string", "minLength": 1},
+        "path": {"type": "string", "minLength": 1},
+        "media_type": {"type": "string", "minLength": 1},
+        "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        "metadata": {"type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1},
+        "message": {"type": "string"},
+        "stage": {"type": "string"},
+        "retryable": {"type": "boolean"},
+        "remediation": {"type": "string"},
+        "details": {"type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "runResult": {
+      "type": "object",
+      "required": [
+        "protocol_version",
+        "tool",
+        "tool_version",
+        "job_id",
+        "status",
+        "artifacts",
+        "error"
+      ],
+      "properties": {
+        "protocol_version": {"$ref": "#/$defs/protocolVersion"},
+        "tool": {"type": "string"},
+        "tool_version": {"type": "string"},
+        "job_id": {"type": "string"},
+        "status": {
+          "type": "string",
+          "enum": ["succeeded", "partial", "failed", "cancelled"]
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/artifact"}
+        },
+        "metrics": {"type": "object"},
+        "warnings": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "error": {
+          "oneOf": [{"$ref": "#/$defs/error"}, {"type": "null"}]
+        },
+        "metadata": {"type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "toolRequest": {
+      "type": "object",
+      "required": ["operation"],
+      "properties": {
+        "protocol_version": {"$ref": "#/$defs/protocolVersion"},
+        "operation": {
+          "type": "string",
+          "pattern": "^(ocr|trans|fetch)\\.[a-z_]+$"
+        },
+        "input": {"type": "object"},
+        "output_dir": {"type": "string"},
+        "options": {"type": "object"},
+        "metadata": {"type": "object"},
+        "job_id": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "protocol_version",
+        "tool",
+        "job_id",
+        "seq",
+        "timestamp",
+        "stage",
+        "state"
+      ],
+      "properties": {
+        "protocol_version": {"$ref": "#/$defs/protocolVersion"},
+        "tool": {"type": "string"},
+        "job_id": {"type": "string"},
+        "seq": {"type": "integer", "minimum": 1},
+        "timestamp": {"type": "string"},
+        "stage": {"type": "string", "minLength": 1},
+        "state": {
+          "type": "string",
+          "enum": ["started", "progress", "done", "failed", "cancelled"]
+        },
+        "payload": {"type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "toolCapability": {
+      "type": "object",
+      "required": [
+        "protocol_version",
+        "tool",
+        "tool_version",
+        "operations",
+        "available",
+        "supports_progress",
+        "supports_cancel"
+      ],
+      "properties": {
+        "protocol_version": {"$ref": "#/$defs/protocolVersion"},
+        "tool": {"type": "string"},
+        "tool_version": {"type": "string"},
+        "operations": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "available": {"type": "boolean"},
+        "supports_progress": {"type": "boolean"},
+        "supports_cancel": {"type": "boolean"},
+        "details": {"type": "object"}
+      },
+      "additionalProperties": false
+    }
+  }
+}
