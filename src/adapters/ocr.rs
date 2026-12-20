@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::{
-    probe_help_text, probe_tool, process_failure, write_secret_temp_json_with_fallback, Adapter,
+    probe_help_text, probe_tool, process_failure, write_secret_temp_json_with_fallback, ToolAdapter,
 };
-use crate::artifacts::{artifact_for_dir, artifact_for_existing};
+use crate::artifacts::{artifact_for_dir, artifact_for_existing_with_mode};
 use crate::context::RunContext;
 use crate::error::SdkError;
 use crate::models::{
@@ -15,7 +15,7 @@ use crate::models::{
     EVENT_STATE_FAILED, EVENT_STATE_PROGRESS, EVENT_STATE_STARTED, STATUS_FAILED, STATUS_SUCCEEDED,
 };
 use crate::options::{input_path, opt_bool, opt_object, opt_string, reject_unknown};
-use crate::process::{run_capture, run_process, ProcessOutput, ToolCommand};
+use crate::process::{run_capture_in_dir, run_process_in_dir, ProcessOutput, ToolCommand};
 
 const OCR_OPERATIONS: &[&str] = &["ocr.parse", "ocr.derive", "ocr.providers", "ocr.doctor"];
 const OCR_PARSE_OPTIONS: &[&str] = &[
@@ -168,6 +168,8 @@ impl OcrAdapter {
         let mut summary_lines: Vec<String> = Vec::new();
         let cancel = ctx.cancel.clone();
         let timeout = ctx.timeout;
+        let envs = ctx.envs.clone();
+        let cwd = ctx.cwd.clone();
         let output = {
             let emitter = &mut ctx.emitter;
             let mut on_line = |line: &str| {
@@ -186,12 +188,13 @@ impl OcrAdapter {
                 }
                 summary_lines.push(line.to_string());
             };
-            run_process(
+            run_process_in_dir(
                 &mut command,
                 cancel,
                 timeout,
                 supports_cancel_stdin,
-                &[],
+                &envs,
+                cwd.as_deref(),
                 &mut on_line,
             )?
         };
@@ -247,6 +250,8 @@ impl OcrAdapter {
         let mut summary_lines: Vec<String> = Vec::new();
         let cancel = ctx.cancel.clone();
         let timeout = ctx.timeout;
+        let envs = ctx.envs.clone();
+        let cwd = ctx.cwd.clone();
         let output = {
             let emitter = &mut ctx.emitter;
             let mut on_line = |line: &str| {
@@ -265,7 +270,15 @@ impl OcrAdapter {
                 }
                 summary_lines.push(line.to_string());
             };
-            run_process(&mut command, cancel, timeout, false, &[], &mut on_line)?
+            run_process_in_dir(
+                &mut command,
+                cancel,
+                timeout,
+                false,
+                &envs,
+                cwd.as_deref(),
+                &mut on_line,
+            )?
         };
 
         handle_process_status("ocr.derive", output, &summary_lines)?;
@@ -288,7 +301,13 @@ impl OcrAdapter {
         ctx.emit("providers", EVENT_STATE_STARTED, started);
         let mut command = self.command.command();
         command.arg("providers").arg("--json");
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         if output.cancelled || output.returncode == Some(130) {
             return Err(SdkError::Cancelled("ocr.providers cancelled".to_string()));
         }
@@ -333,7 +352,13 @@ impl OcrAdapter {
         ctx.emit("doctor", EVENT_STATE_STARTED, started);
         let mut command = self.command.command();
         command.arg("doctor").arg("--json");
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         if output.cancelled || output.returncode == Some(130) {
             return Err(SdkError::Cancelled("ocr.doctor cancelled".to_string()));
         }
@@ -391,7 +416,11 @@ impl OcrAdapter {
     }
 }
 
-impl Adapter for OcrAdapter {
+impl ToolAdapter for OcrAdapter {
+    fn tool_name(&self) -> &str {
+        "ocr"
+    }
+
     fn capability(&self) -> ToolCapability {
         probe_tool("ocr", &self.command, OCR_OPERATIONS)
     }
@@ -552,31 +581,35 @@ fn finish_ocr_summary(
             bundle_dir,
             bundle_meta,
         )?);
-        if let Some(artifact) = artifact_for_existing(
+        if let Some(artifact) = artifact_for_existing_with_mode(
             "ocr_ir",
             &bundle_dir.join("derived").join("resolved_document.json"),
             "application/json",
+            ctx.hash_mode,
         )? {
             artifacts.push(artifact);
         }
-        if let Some(artifact) = artifact_for_existing(
+        if let Some(artifact) = artifact_for_existing_with_mode(
             "ocr_raw",
             &bundle_dir.join("raw").join("raw_document.json"),
             "application/json",
+            ctx.hash_mode,
         )? {
             artifacts.push(artifact);
         }
-        if let Some(artifact) = artifact_for_existing(
+        if let Some(artifact) = artifact_for_existing_with_mode(
             "markdown",
             &bundle_dir.join("exports").join("fulltext.md"),
             "text/markdown",
+            ctx.hash_mode,
         )? {
             artifacts.push(artifact);
         }
-        if let Some(artifact) = artifact_for_existing(
+        if let Some(artifact) = artifact_for_existing_with_mode(
             "ocr_manifest",
             &bundle_dir.join("bundle.manifest.json"),
             "application/json",
+            ctx.hash_mode,
         )? {
             artifacts.push(artifact);
         }

@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 
 use super::{
     probe_help_text, probe_tool, process_failure, value_string_list,
-    write_secret_temp_json_with_fallback, Adapter,
+    write_secret_temp_json_with_fallback, ToolAdapter,
 };
-use crate::artifacts::{artifact_for_dir, artifact_for_existing};
+use crate::artifacts::{artifact_for_dir, artifact_for_existing_with_mode};
 use crate::context::RunContext;
 use crate::error::SdkError;
 use crate::models::{
@@ -18,7 +18,7 @@ use crate::models::{
     STATUS_SUCCEEDED,
 };
 use crate::options::{input_path, opt_bool, opt_object, opt_page_list, opt_string, reject_unknown};
-use crate::process::{run_capture, run_process, ToolCommand};
+use crate::process::{run_capture_in_dir, run_process_in_dir, ToolCommand};
 
 const TRANS_OPERATIONS: &[&str] = &["trans.translate", "trans.doctor"];
 const TRANS_DOCTOR_OPTIONS: &[&str] = &["config_path", "base_url", "model", "output"];
@@ -231,6 +231,8 @@ impl TransAdapter {
         let mut unparsed_lines: Vec<String> = Vec::new();
         let cancel = ctx.cancel.clone();
         let timeout = ctx.timeout;
+        let merged_envs = ctx.merged_envs(&envs);
+        let cwd = ctx.cwd.clone();
         let output = {
             let emitter = &mut ctx.emitter;
             let mut on_line = |line: &str| {
@@ -250,7 +252,15 @@ impl TransAdapter {
                     _ => unparsed_lines.push(trimmed.to_string()),
                 }
             };
-            run_process(&mut command, cancel, timeout, true, &envs, &mut on_line)?
+            run_process_in_dir(
+                &mut command,
+                cancel,
+                timeout,
+                true,
+                &merged_envs,
+                cwd.as_deref(),
+                &mut on_line,
+            )?
         };
 
         if output.cancelled || output.returncode == Some(130) {
@@ -323,21 +333,28 @@ impl TransAdapter {
 
         let mut artifacts: Vec<Artifact> = Vec::new();
         let translated_pdf = output_dir.join("translated.pdf");
-        if let Some(artifact) =
-            artifact_for_existing("translated_pdf", &translated_pdf, "application/pdf")?
-        {
-            artifacts.push(artifact);
-        }
-        if let Some(artifact) = artifact_for_existing(
-            "layout_json",
-            &output_dir.join("layout.json"),
-            "application/json",
+        if let Some(artifact) = artifact_for_existing_with_mode(
+            "translated_pdf",
+            &translated_pdf,
+            "application/pdf",
+            ctx.hash_mode,
         )? {
             artifacts.push(artifact);
         }
-        if let Some(artifact) =
-            artifact_for_existing("translation_json", &translation_path, "application/json")?
-        {
+        if let Some(artifact) = artifact_for_existing_with_mode(
+            "layout_json",
+            &output_dir.join("layout.json"),
+            "application/json",
+            ctx.hash_mode,
+        )? {
+            artifacts.push(artifact);
+        }
+        if let Some(artifact) = artifact_for_existing_with_mode(
+            "translation_json",
+            &translation_path,
+            "application/json",
+            ctx.hash_mode,
+        )? {
             artifacts.push(artifact);
         }
         let previews_dir = output_dir.join("previews");
@@ -353,7 +370,12 @@ impl TransAdapter {
                 .collect();
             previews.sort();
             for path in previews {
-                if let Some(artifact) = artifact_for_existing("preview_png", &path, "image/png")? {
+                if let Some(artifact) = artifact_for_existing_with_mode(
+                    "preview_png",
+                    &path,
+                    "image/png",
+                    ctx.hash_mode,
+                )? {
                     artifacts.push(artifact);
                 }
             }
@@ -437,7 +459,13 @@ impl TransAdapter {
             command.arg("--output").arg(output_dir);
         }
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         if output.cancelled || output.returncode == Some(130) {
             return Err(SdkError::Cancelled("trans.doctor cancelled".to_string()));
         }
@@ -494,7 +522,11 @@ impl TransAdapter {
     }
 }
 
-impl Adapter for TransAdapter {
+impl ToolAdapter for TransAdapter {
+    fn tool_name(&self) -> &str {
+        "trans"
+    }
+
     fn capability(&self) -> ToolCapability {
         probe_tool("trans", &self.command, TRANS_OPERATIONS)
     }

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 #[test]
 fn versions_are_independent() {
-    assert_eq!(SDK_VERSION, "0.1.3");
+    assert_eq!(SDK_VERSION, "0.1.4");
     assert_eq!(PROTOCOL_VERSION, "0.1.0");
 }
 
@@ -84,6 +84,10 @@ fn bundled_schema_is_valid_json_with_definitions() {
     assert_eq!(
         defs["runResult"]["properties"]["protocol_version"]["$ref"],
         "#/$defs/protocolVersion"
+    );
+    assert_eq!(
+        defs["toolRequest"]["properties"]["operation"]["pattern"],
+        "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_]*$"
     );
 }
 

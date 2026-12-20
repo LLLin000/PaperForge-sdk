@@ -1,4 +1,4 @@
-//! Built-in tool adapters (ocr, trans, fetch).
+//! Pluggable tool adapter trait and built-in adapters (`ocr`, `trans`, `fetch`).
 
 pub(crate) mod fetch;
 pub(crate) mod ocr;
@@ -11,14 +11,24 @@ use crate::process::{run_capture, ToolCommand};
 use serde_json::{Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) trait Adapter {
+/// Pluggable contract for any PaperForge tool or custom adapter.
+///
+/// Built-in adapters (`ocr`, `trans`, `fetch`) and external/third-party tools
+/// both implement `ToolAdapter` and register with [`crate::PaperForgeClient`].
+pub trait ToolAdapter: Send + Sync {
+    /// Canonical tool prefix matching `<tool>.<verb>` operations (e.g. `"ocr"`).
+    fn tool_name(&self) -> &str;
+
+    /// Probe availability, version, and advertised operations for this tool.
     fn capability(&self) -> ToolCapability;
+
+    /// Execute one protocol operation for this tool.
     fn run(&self, request: &ToolRequest, ctx: &mut RunContext<'_>) -> Result<RunResult, SdkError>;
 }
 
@@ -39,23 +49,23 @@ pub(crate) fn resolve_command(
     ToolCommand::new(default_program)
 }
 
-pub(crate) fn probe_tool(tool: &str, command: &ToolCommand, operations: &[&str]) -> ToolCapability {
+/// Probe a CLI tool via `--version` with a bounded timeout (5 s) so hung or
+/// antivirus-stalled binaries never deadlock capability discovery.
+pub fn probe_tool(tool: &str, command: &ToolCommand, operations: &[&str]) -> ToolCapability {
     let mut process = command.command();
-    process
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
-    match process.output() {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    process.arg("--version");
+    match run_capture(&mut process, None, Some(PROBE_TIMEOUT), &[]) {
+        Ok((output, stdout_raw)) => {
+            if output.timed_out {
+                return ToolCapability::unavailable(
+                    tool,
+                    operations,
+                    &command.program_display(),
+                    format!("version probe timed out after {}s", PROBE_TIMEOUT.as_secs()),
+                );
+            }
+            let stdout = stdout_raw.trim().to_string();
+            let stderr = output.stderr.trim().to_string();
             let text = if stdout.is_empty() {
                 stderr.clone()
             } else {
@@ -78,7 +88,7 @@ pub(crate) fn probe_tool(tool: &str, command: &ToolCommand, operations: &[&str])
                 tool: tool.to_string(),
                 tool_version: version,
                 operations: operations.iter().map(|op| (*op).to_string()).collect(),
-                available: output.status.success(),
+                available: output.returncode == Some(0),
                 supports_progress: true,
                 supports_cancel: true,
                 details,

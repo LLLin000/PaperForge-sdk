@@ -201,16 +201,18 @@ fn classify_process_failure(
         details.insert("returncode".to_string(), Value::from(code));
     }
     if !stderr.is_empty() {
+        let redacted_stderr = redact_secrets(stderr);
         let tail: String = {
-            let mut start = stderr.len().saturating_sub(4000);
-            while !stderr.is_char_boundary(start) && start < stderr.len() {
+            let mut start = redacted_stderr.len().saturating_sub(4000);
+            while !redacted_stderr.is_char_boundary(start) && start < redacted_stderr.len() {
                 start += 1;
             }
-            stderr[start..].to_string()
+            redacted_stderr[start..].to_string()
         };
         details.insert("stderr".to_string(), Value::String(tail));
     }
-    let mut error = ErrorInfo::new(code, message)
+    let redacted_message = redact_secrets(message);
+    let mut error = ErrorInfo::new(code, redacted_message)
         .with_stage(stage)
         .with_retryable(retryable)
         .with_details(details);
@@ -221,6 +223,164 @@ fn classify_process_failure(
         error = error.with_remediation("Install the missing tool or Python package.");
     }
     (STATUS_FAILED.to_string(), error)
+}
+
+/// Redact common credential patterns (Bearer/Basic tokens, prefixed API keys,
+/// and `api_key`/`token`/`password`/`secret` assignments) before surfacing
+/// subprocess error text in protocol envelopes.
+pub fn redact_secrets(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        lines.push(redact_line_secrets(line));
+    }
+    lines.join("\n")
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn redact_line_secrets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let lower = line.to_ascii_lowercase();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // 1. Authorization schemes: `Bearer <token>` / `Basic <token>`
+        let scheme_len = if lower[i..].starts_with("bearer ") {
+            Some(7)
+        } else if lower[i..].starts_with("basic ") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if boundary_ok {
+                let mut val_start = i + slen;
+                while val_start < bytes.len() && bytes[val_start] == b' ' {
+                    val_start += 1;
+                }
+                let mut val_end = val_start;
+                while val_end < bytes.len() && is_token_char(bytes[val_end]) {
+                    val_end += 1;
+                }
+                if val_end.saturating_sub(val_start) >= 6 {
+                    out.push_str(&line[i..val_start]);
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Well-known prefixed keys (`sk-...`, `ghp_...`, `gho_...`, `github_pat_...`, `xoxb-...`)
+        let prefix_match = (i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_')))
+            && [
+                ("sk-", 12usize),
+                ("ghp_", 12),
+                ("gho_", 12),
+                ("github_pat_", 16),
+                ("xoxb-", 12),
+                ("aiza", 20),
+            ]
+            .iter()
+            .any(|(prefix, min_len)| {
+                lower[i..].starts_with(prefix) && {
+                    let mut end = i;
+                    while end < bytes.len() && is_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    end - i >= *min_len
+                }
+            });
+        if prefix_match {
+            let mut end = i;
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            out.push_str("[REDACTED]");
+            i = end;
+            continue;
+        }
+
+        // 3. Key-value assignments like `api_key=xxx`, `"api_token": "xxx"`, `password=xxx`
+        let kv_key = [
+            "api_key",
+            "apikey",
+            "api_token",
+            "access_token",
+            "auth_token",
+            "secret_key",
+            "password",
+        ]
+        .iter()
+        .find(|key| lower[i..].starts_with(**key));
+        if let Some(key) = kv_key {
+            let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after_key = i + key.len();
+            if boundary_ok && after_key < bytes.len() {
+                let mut sep = after_key;
+                if bytes[sep] == b'"' || bytes[sep] == b'\'' {
+                    sep += 1;
+                }
+                while sep < bytes.len() && bytes[sep] == b' ' {
+                    sep += 1;
+                }
+                if sep < bytes.len() && (bytes[sep] == b'=' || bytes[sep] == b':') {
+                    sep += 1;
+                    while sep < bytes.len() && bytes[sep] == b' ' {
+                        sep += 1;
+                    }
+                    let quote = if sep < bytes.len() && (bytes[sep] == b'"' || bytes[sep] == b'\'')
+                    {
+                        let q = bytes[sep];
+                        sep += 1;
+                        Some(q)
+                    } else {
+                        None
+                    };
+                    let val_start = sep;
+                    let mut val_end = val_start;
+                    while val_end < bytes.len()
+                        && match quote {
+                            Some(q) => bytes[val_end] != q,
+                            None => is_token_char(bytes[val_end]),
+                        }
+                    {
+                        val_end += 1;
+                    }
+                    let val_lower = &lower[val_start..val_end];
+                    let is_placeholder = val_lower.is_empty()
+                        || matches!(
+                            val_lower,
+                            "none" | "null" | "true" | "false" | "missing" | "empty" | "[redacted]"
+                        );
+                    if !is_placeholder && val_end - val_start >= 4 {
+                        out.push_str(&line[i..val_start]);
+                        out.push_str("[REDACTED]");
+                        if let Some(q) = quote {
+                            if val_end < bytes.len() && bytes[val_end] == q {
+                                out.push(q as char);
+                                val_end += 1;
+                            }
+                        }
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Advance one UTF-8 char
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 /// Error returned by `RunResult::raise_for_status`.
@@ -290,5 +450,69 @@ mod tests {
             assert_eq!(info.code, expected_code, "for {message}");
             assert_eq!(info.retryable, expected_retryable, "for {message}");
         }
+    }
+
+    #[test]
+    fn redact_secrets_masks_credentials_and_preserves_prose() {
+        assert_eq!(
+            redact_secrets("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def"),
+            "Authorization: Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("Authorization: Basic dXNlcjpwYXNzMTIz"),
+            "Authorization: Basic [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("failed with key sk-proj-1234567890abcdef in request"),
+            "failed with key [REDACTED] in request"
+        );
+        assert_eq!(
+            redact_secrets("token=sk-live-abcdef1234567890"),
+            "token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("ghp_1234567890abcdef and github_pat_1234567890abcdef"),
+            "[REDACTED] and [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("api_key=super_secret_value_123"),
+            "api_key=[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets(r#"{"api_token": "tok_secret_9999", "ok": false}"#),
+            r#"{"api_token": "[REDACTED]", "ok": false}"#
+        );
+        assert_eq!(
+            redact_secrets("password=mysecretpass\nOPENAI_API_KEY=sk-1234567890abcdef"),
+            "password=[REDACTED]\nOPENAI_API_KEY=[REDACTED]"
+        );
+
+        // Normal prose and non-secret placeholders must stay intact
+        for prose in [
+            "API key is missing",
+            "HTTP 401 Unauthorized: provider requires a token",
+            "api_key=none",
+            "api_key=null",
+            "password=missing",
+            "api_key=[REDACTED]",
+        ] {
+            assert_eq!(redact_secrets(prose), prose, "should preserve `{prose}`");
+        }
+    }
+
+    #[test]
+    fn classify_process_failure_redacts_secrets_in_message_and_stderr() {
+        let msg = "HTTP 401 Unauthorized: Bearer my_secret_bearer_token_99";
+        let stderr = "debug: api_key=topsecret12345 key=sk-prod-1234567890abcdef";
+        let (status, info) = classify_process_failure(msg, stderr, Some(1), "trans");
+        assert_eq!(status, STATUS_FAILED);
+        assert_eq!(info.code, "auth_missing");
+        assert!(!info.message.contains("my_secret_bearer_token_99"));
+        assert!(info.message.contains("Bearer [REDACTED]"));
+        let err_stderr = info.details["stderr"].as_str().unwrap();
+        assert!(!err_stderr.contains("topsecret12345"));
+        assert!(!err_stderr.contains("sk-prod-1234567890abcdef"));
+        assert!(err_stderr.contains("api_key=[REDACTED]"));
+        assert!(err_stderr.contains("key=[REDACTED]"));
     }
 }

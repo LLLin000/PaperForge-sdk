@@ -1,8 +1,9 @@
-//! Subprocess runner with streaming stdout, bounded stderr tail, timeout, and cancellation.
+//! Subprocess runner with streaming stdout, bounded stderr tail, timeout,
+//! scoped env/cwd, and cross-platform process-tree cancellation.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -18,11 +19,14 @@ const MAX_STDERR_LINE_BYTES: usize = 8192;
 const POST_EXIT_DRAIN_QUIET: Duration = Duration::from_millis(500);
 const POST_KILL_WAIT: Duration = Duration::from_secs(2);
 
-/// A tool executable plus optional leading arguments (useful for `python -m` or test doubles).
+/// A tool executable plus optional leading arguments, environment overrides,
+/// and working directory (useful for `python -m`, managed venvs, or test doubles).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
+    pub envs: Vec<(String, String)>,
+    pub current_dir: Option<PathBuf>,
 }
 
 impl ToolCommand {
@@ -30,6 +34,8 @@ impl ToolCommand {
         Self {
             program: program.into(),
             args: Vec::new(),
+            envs: Vec::new(),
+            current_dir: None,
         }
     }
 
@@ -47,6 +53,27 @@ impl ToolCommand {
         self
     }
 
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn with_envs<I, K, V>(mut self, envs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.envs
+            .extend(envs.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
+    pub fn with_current_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.current_dir = Some(dir.into());
+        self
+    }
+
     pub fn program_display(&self) -> String {
         if self.args.is_empty() {
             self.program.to_string_lossy().into_owned()
@@ -57,9 +84,15 @@ impl ToolCommand {
         }
     }
 
-    pub(crate) fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
+        for (key, value) in &self.envs {
+            command.env(key, value);
+        }
+        if let Some(dir) = self.current_dir.as_deref() {
+            command.current_dir(dir);
+        }
         command
     }
 }
@@ -138,13 +171,190 @@ fn configure_command(command: &mut Command, cancel_stdin: bool) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
 }
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(job_attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct ProcessTreeGuard {
+        handle: *mut c_void,
+    }
+
+    impl ProcessTreeGuard {
+        pub(super) fn attach(child: &Child) -> Self {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if job.is_null() {
+                    return Self {
+                        handle: std::ptr::null_mut(),
+                    };
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    let _ = CloseHandle(job);
+                    return Self {
+                        handle: std::ptr::null_mut(),
+                    };
+                }
+                let assigned = AssignProcessToJobObject(job, child.as_raw_handle());
+                if assigned == 0 {
+                    let _ = CloseHandle(job);
+                    return Self {
+                        handle: std::ptr::null_mut(),
+                    };
+                }
+                Self { handle: job }
+            }
+        }
+
+        pub(super) fn terminate(&mut self, child: &mut Child) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, 1);
+                }
+            }
+            let _ = child.kill();
+        }
+    }
+
+    impl Drop for ProcessTreeGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix_group {
+    use std::process::Child;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    const SIGKILL: i32 = 9;
+
+    pub(super) struct ProcessTreeGuard {
+        pgid: i32,
+    }
+
+    impl ProcessTreeGuard {
+        pub(super) fn attach(child: &Child) -> Self {
+            Self {
+                pgid: child.id() as i32,
+            }
+        }
+
+        pub(super) fn terminate(&mut self, child: &mut Child) {
+            if self.pgid > 0 {
+                unsafe {
+                    let _ = kill(-self.pgid, SIGKILL);
+                }
+            }
+            let _ = child.kill();
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod fallback_group {
+    use std::process::Child;
+
+    pub(super) struct ProcessTreeGuard;
+
+    impl ProcessTreeGuard {
+        pub(super) fn attach(_child: &Child) -> Self {
+            Self
+        }
+
+        pub(super) fn terminate(&mut self, child: &mut Child) {
+            let _ = child.kill();
+        }
+    }
+}
+
+#[cfg(windows)]
+use win_job::ProcessTreeGuard;
+#[cfg(unix)]
+use unix_group::ProcessTreeGuard;
+#[cfg(not(any(windows, unix)))]
+use fallback_group::ProcessTreeGuard;
 
 /// Run a command, forwarding stdout lines to `on_line` on the caller's thread.
 ///
-/// Cancellation terminates the child after a short grace period when
-/// `cancel_stdin` is true (used by `paperforge-trans --cancel-stdin`).
-pub(crate) fn run_process(
+/// Cancellation terminates the child process tree after a short grace period when
+/// `cancel_stdin` is true (used by `paperforge-trans`/`ocr`/`fetch --cancel-stdin`).
+pub fn run_process(
     command: &mut Command,
     cancel: Option<Arc<AtomicBool>>,
     timeout: Option<Duration>,
@@ -152,8 +362,24 @@ pub(crate) fn run_process(
     envs: &[(String, String)],
     on_line: &mut dyn FnMut(&str),
 ) -> Result<ProcessOutput, SdkError> {
+    run_process_in_dir(command, cancel, timeout, cancel_stdin, envs, None, on_line)
+}
+
+/// Like [`run_process`], with an optional working-directory override.
+pub fn run_process_in_dir(
+    command: &mut Command,
+    cancel: Option<Arc<AtomicBool>>,
+    timeout: Option<Duration>,
+    cancel_stdin: bool,
+    envs: &[(String, String)],
+    cwd: Option<&Path>,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<ProcessOutput, SdkError> {
     for (key, value) in envs {
         command.env(key, value);
+    }
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
     }
     configure_command(command, cancel_stdin);
 
@@ -175,6 +401,7 @@ pub(crate) fn run_process(
             SdkError::Io(error)
         }
     })?;
+    let mut tree_guard = ProcessTreeGuard::attach(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -221,16 +448,16 @@ pub(crate) fn run_process(
                 }
                 cancel_deadline = Some(Instant::now() + Duration::from_secs(3));
             } else {
-                let _ = child.kill();
+                tree_guard.terminate(&mut child);
             }
         }
         if !cancelled && !timed_out && started.elapsed() >= effective_timeout {
             timed_out = true;
-            let _ = child.kill();
+            tree_guard.terminate(&mut child);
         }
         if let Some(deadline) = cancel_deadline {
             if Instant::now() >= deadline {
-                let _ = child.kill();
+                tree_guard.terminate(&mut child);
                 cancel_deadline = None;
             }
         }
@@ -280,7 +507,7 @@ pub(crate) fn run_process(
     drop(rx);
 
     let mut reap_deadline = if cancelled || timed_out {
-        let _ = child.kill();
+        tree_guard.terminate(&mut child);
         Some(Instant::now() + POST_KILL_WAIT)
     } else {
         None
@@ -291,12 +518,12 @@ pub(crate) fn run_process(
             Ok(None) => {
                 if !cancelled && !timed_out && started.elapsed() >= effective_timeout {
                     timed_out = true;
-                    let _ = child.kill();
+                    tree_guard.terminate(&mut child);
                     reap_deadline = Some(Instant::now() + POST_KILL_WAIT);
                 }
                 if let Some(deadline) = reap_deadline {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
+                        tree_guard.terminate(&mut child);
                         break None;
                     }
                 }
@@ -322,15 +549,26 @@ pub(crate) fn run_process(
 }
 
 /// Convenience wrapper collecting stdout lines into a single string.
-pub(crate) fn run_capture(
+pub fn run_capture(
     command: &mut Command,
     cancel: Option<Arc<AtomicBool>>,
     timeout: Option<Duration>,
     envs: &[(String, String)],
 ) -> Result<(ProcessOutput, String), SdkError> {
+    run_capture_in_dir(command, cancel, timeout, envs, None)
+}
+
+/// Like [`run_capture`], with an optional working-directory override.
+pub fn run_capture_in_dir(
+    command: &mut Command,
+    cancel: Option<Arc<AtomicBool>>,
+    timeout: Option<Duration>,
+    envs: &[(String, String)],
+    cwd: Option<&Path>,
+) -> Result<(ProcessOutput, String), SdkError> {
     let mut lines = Vec::new();
     let mut on_line = |line: &str| lines.push(line.to_string());
-    let output = run_process(command, cancel, timeout, false, envs, &mut on_line)?;
+    let output = run_process_in_dir(command, cancel, timeout, false, envs, cwd, &mut on_line)?;
     Ok((output, lines.join("\n")))
 }
 
@@ -434,5 +672,149 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "run_process hung on grandchild pipe for {elapsed:?}"
         );
+    }
+
+    fn is_pid_alive(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const STILL_ACTIVE: u32 = 259;
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn OpenProcess(
+                    desired_access: u32,
+                    inherit_handle: i32,
+                    process_id: u32,
+                ) -> *mut c_void;
+                fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+                fn CloseHandle(object: *mut c_void) -> i32;
+            }
+
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                let mut exit_code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut exit_code as *mut u32);
+                let _ = CloseHandle(handle);
+                ok != 0 && exit_code == STILL_ACTIVE
+            }
+        }
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe { kill(pid as i32, 0) == 0 }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    fn wait_pid_dead(pid: u32, max_wait: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < max_wait {
+            if !is_pid_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        !is_pid_alive(pid)
+    }
+
+    #[test]
+    fn process_tree_kill_on_cancel_terminates_grandchild_without_hanging() {
+        let Some(python) = python_bin() else {
+            eprintln!("python not available; skipping cancel process-tree test");
+            return;
+        };
+        let mut cmd = Command::new(&python);
+        cmd.arg("-c").arg(
+            "import subprocess, sys, time; \
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], close_fds=False); \
+             print(f'GRANDCHILD_PID:{p.pid}', flush=True); \
+             time.sleep(30)",
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let mut grandchild_pid: Option<u32> = None;
+        let started = Instant::now();
+        let output = run_process(
+            &mut cmd,
+            Some(cancel),
+            Some(Duration::from_secs(10)),
+            false,
+            &[],
+            &mut |line| {
+                if let Some(rest) = line.strip_prefix("GRANDCHILD_PID:") {
+                    if let Ok(pid) = rest.trim().parse::<u32>() {
+                        grandchild_pid = Some(pid);
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(output.cancelled, "expected cancelled output: {output:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "process-tree cancel took too long: {elapsed:?}"
+        );
+        let pid = grandchild_pid.expect("parent should have printed grandchild PID");
+        assert!(
+            wait_pid_dead(pid, Duration::from_secs(3)),
+            "grandchild process {pid} survived parent tree cancellation"
+        );
+    }
+
+    #[test]
+    fn process_tree_kill_on_timeout_terminates_grandchild_without_hanging() {
+        let Some(python) = python_bin() else {
+            eprintln!("python not available; skipping timeout process-tree test");
+            return;
+        };
+        let mut cmd = Command::new(&python);
+        cmd.arg("-c").arg(
+            "import subprocess, sys, time; \
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], close_fds=False); \
+             print(f'GRANDCHILD_PID:{p.pid}', flush=True); \
+             time.sleep(30)",
+        );
+        let mut grandchild_pid: Option<u32> = None;
+        let started = Instant::now();
+        let output = run_process(
+            &mut cmd,
+            None,
+            Some(Duration::from_millis(800)),
+            false,
+            &[],
+            &mut |line| {
+                if let Some(rest) = line.strip_prefix("GRANDCHILD_PID:") {
+                    if let Ok(pid) = rest.trim().parse::<u32>() {
+                        grandchild_pid = Some(pid);
+                    }
+                }
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(output.timed_out, "expected timed_out output: {output:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "process-tree timeout took too long: {elapsed:?}"
+        );
+        if let Some(pid) = grandchild_pid {
+            assert!(
+                wait_pid_dead(pid, Duration::from_secs(3)),
+                "grandchild process {pid} survived parent tree timeout"
+            );
+        }
     }
 }

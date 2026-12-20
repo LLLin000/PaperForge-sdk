@@ -1,11 +1,13 @@
 use paperforge_sdk::{
-    read_events, ClientConfig, Event, PaperForgeClient, RunOptions, ToolCommand, ToolRequest,
-    STATUS_CANCELLED, STATUS_FAILED, STATUS_PARTIAL, STATUS_SUCCEEDED,
+    read_events, ArtifactHashMode, ClientConfig, Event, PaperForgeClient, RunContext, RunOptions,
+    RunResult, SdkError, ToolAdapter, ToolCapability, ToolCommand, ToolRequest, EVENT_STATE_DONE,
+    PROTOCOL_VERSION, STATUS_CANCELLED, STATUS_FAILED, STATUS_PARTIAL, STATUS_SUCCEEDED,
 };
+use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -1055,4 +1057,478 @@ fn fetch_jobs_sessions_unlock_schools_and_export_citations_work() {
     );
     assert_eq!(bad_format.status, STATUS_FAILED);
     assert_eq!(bad_format.error.as_ref().unwrap().code, "invalid_input");
+}
+
+struct CountingAdapter {
+    name: String,
+    version: String,
+    operations: Vec<String>,
+    probes: Arc<AtomicUsize>,
+    available: Arc<AtomicBool>,
+}
+
+impl CountingAdapter {
+    fn new(name: &str, op: &str, probes: Arc<AtomicUsize>, available: Arc<AtomicBool>) -> Self {
+        Self {
+            name: name.to_string(),
+            version: "1.2.3-custom".to_string(),
+            operations: vec![op.to_string()],
+            probes,
+            available,
+        }
+    }
+}
+
+impl ToolAdapter for CountingAdapter {
+    fn tool_name(&self) -> &str {
+        &self.name
+    }
+
+    fn capability(&self) -> ToolCapability {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        ToolCapability {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            tool: self.name.clone(),
+            tool_version: self.version.clone(),
+            operations: self.operations.clone(),
+            available: self.available.load(Ordering::SeqCst),
+            supports_progress: true,
+            supports_cancel: true,
+            details: Map::new(),
+        }
+    }
+
+    fn run(&self, request: &ToolRequest, ctx: &mut RunContext<'_>) -> Result<RunResult, SdkError> {
+        let mut payload = Map::new();
+        payload.insert(
+            "operation".to_string(),
+            Value::String(request.operation.clone()),
+        );
+        ctx.emit("echo", EVENT_STATE_DONE, payload);
+        let mut metadata = Map::new();
+        if let Some(msg) = request.input.get("message") {
+            metadata.insert("echo".to_string(), msg.clone());
+        }
+        metadata.insert(
+            "env_count".to_string(),
+            Value::from(ctx.envs.len() as u64),
+        );
+        if let Some(cwd) = ctx.cwd.as_deref() {
+            metadata.insert(
+                "cwd".to_string(),
+                Value::String(cwd.to_string_lossy().into_owned()),
+            );
+        }
+        Ok(ctx.finish_ok(Vec::new(), Map::new(), Vec::new(), metadata))
+    }
+}
+
+#[test]
+fn client_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PaperForgeClient>();
+}
+
+#[test]
+fn custom_tool_adapter_registration_and_execution() {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let available = Arc::new(AtomicBool::new(true));
+    let custom = Arc::new(CountingAdapter::new(
+        "custom",
+        "custom.echo",
+        probes.clone(),
+        available.clone(),
+    ));
+
+    let client = PaperForgeClient::with_config(
+        ClientConfig::new()
+            .with_enabled_tools::<[&str; 0], &str>([])
+            .with_adapter(custom)
+            .with_env("PF_TEST_A", "1"),
+    );
+    assert_eq!(client.registered_tools(), vec!["custom".to_string()]);
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+    let mut events = Vec::new();
+    let mut cb = |event: &Event| events.push(event.clone());
+    let temp = TempDir::new("custom-echo");
+    let res = client.run(
+        &ToolRequest::new("custom.echo").input_string("message", "hello-sdk"),
+        RunOptions::new()
+            .on_event(&mut cb)
+            .env("PF_TEST_B", "2")
+            .cwd(&temp.0),
+    );
+    drop(cb);
+    assert_eq!(res.status, STATUS_SUCCEEDED, "{:?}", res.error);
+    assert_eq!(res.tool, "custom");
+    assert_eq!(res.tool_version, "1.2.3-custom");
+    assert_eq!(res.metadata["echo"], "hello-sdk");
+    assert_eq!(res.metadata["env_count"], 2);
+    assert_eq!(
+        res.metadata["cwd"].as_str(),
+        Some(temp.0.to_string_lossy().as_ref())
+    );
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert!(events
+        .iter()
+        .any(|e| e.stage == "echo" && e.state == "done"));
+    assert!(events
+        .iter()
+        .any(|e| e.stage == "run" && e.state == "done"));
+
+    // Unsupported verb on custom tool
+    let bad_verb = client.run(&ToolRequest::new("custom.nope"), RunOptions::default());
+    assert_eq!(bad_verb.status, STATUS_FAILED);
+    assert_eq!(bad_verb.error.as_ref().unwrap().code, "unsupported");
+
+    // Dynamic registration via register_adapter
+    let probes2 = Arc::new(AtomicUsize::new(0));
+    let avail2 = Arc::new(AtomicBool::new(true));
+    client.register_adapter(Arc::new(CountingAdapter::new(
+        "plugin-x",
+        "plugin-x.ping",
+        probes2.clone(),
+        avail2,
+    )));
+    assert_eq!(
+        client.registered_tools(),
+        vec!["custom".to_string(), "plugin-x".to_string()]
+    );
+    let ping = client.run(&ToolRequest::new("plugin-x.ping"), RunOptions::default());
+    assert_eq!(ping.status, STATUS_SUCCEEDED);
+    assert_eq!(probes2.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn enabled_tools_hides_disabled_builtins_and_refuses_them_as_unsupported() {
+    let Some(ocr_cmd) = fake_command("ocr") else {
+        eprintln!("python not available; skipping enabled_tools test");
+        return;
+    };
+    let client = PaperForgeClient::with_config(
+        ClientConfig::new()
+            .with_ocr_command(ocr_cmd)
+            .with_trans_command(fake_command("trans").unwrap())
+            .with_fetch_command(fake_command("fetch").unwrap())
+            .with_enabled_tools(["ocr"]),
+    );
+
+    assert_eq!(client.registered_tools(), vec!["ocr".to_string()]);
+    assert!(client.capability("ocr").is_some());
+    assert!(client.capability("trans").is_none());
+    assert!(client.capability("fetch").is_none());
+
+    let caps = client.capabilities();
+    assert_eq!(caps.len(), 1);
+    assert!(caps.contains_key("ocr"));
+
+    let trans_res = client.run(&ToolRequest::new("trans.doctor"), RunOptions::default());
+    assert_eq!(trans_res.status, STATUS_FAILED);
+    assert_eq!(trans_res.error.as_ref().unwrap().code, "unsupported");
+
+    let fetch_res = client.run(&ToolRequest::new("fetch.doctor"), RunOptions::default());
+    assert_eq!(fetch_res.status, STATUS_FAILED);
+    assert_eq!(fetch_res.error.as_ref().unwrap().code, "unsupported");
+
+    let ocr_res = client.run(&ToolRequest::new("ocr.doctor"), RunOptions::default());
+    assert_eq!(ocr_res.status, STATUS_SUCCEEDED, "{:?}", ocr_res.error);
+}
+
+#[test]
+fn lazy_probing_invalidation_and_set_tool_command() {
+    let ocr_probes = Arc::new(AtomicUsize::new(0));
+    let trans_probes = Arc::new(AtomicUsize::new(0));
+    let fetch_probes = Arc::new(AtomicUsize::new(0));
+
+    let client = PaperForgeClient::with_config(
+        ClientConfig::new()
+            .with_adapter(Arc::new(CountingAdapter::new(
+                "ocr",
+                "ocr.ping",
+                ocr_probes.clone(),
+                Arc::new(AtomicBool::new(true)),
+            )))
+            .with_adapter(Arc::new(CountingAdapter::new(
+                "trans",
+                "trans.ping",
+                trans_probes.clone(),
+                Arc::new(AtomicBool::new(true)),
+            )))
+            .with_adapter(Arc::new(CountingAdapter::new(
+                "fetch",
+                "fetch.ping",
+                fetch_probes.clone(),
+                Arc::new(AtomicBool::new(true)),
+            ))),
+    );
+
+    // No eager probing on construction
+    assert_eq!(ocr_probes.load(Ordering::SeqCst), 0);
+    assert_eq!(trans_probes.load(Ordering::SeqCst), 0);
+    assert_eq!(fetch_probes.load(Ordering::SeqCst), 0);
+
+    // Probing & running ocr must NOT probe trans or fetch
+    assert!(client.capability("ocr").unwrap().available);
+    assert_eq!(ocr_probes.load(Ordering::SeqCst), 1);
+    assert_eq!(trans_probes.load(Ordering::SeqCst), 0);
+    assert_eq!(fetch_probes.load(Ordering::SeqCst), 0);
+
+    let run_res = client.run(&ToolRequest::new("ocr.ping"), RunOptions::default());
+    assert_eq!(run_res.status, STATUS_SUCCEEDED);
+    assert_eq!(ocr_probes.load(Ordering::SeqCst), 1);
+    assert_eq!(trans_probes.load(Ordering::SeqCst), 0);
+    assert_eq!(fetch_probes.load(Ordering::SeqCst), 0);
+
+    // invalidate_capability re-probes only that tool
+    client.invalidate_capability("ocr");
+    assert!(client.capability("ocr").unwrap().available);
+    assert_eq!(ocr_probes.load(Ordering::SeqCst), 2);
+    assert_eq!(trans_probes.load(Ordering::SeqCst), 0);
+    assert_eq!(fetch_probes.load(Ordering::SeqCst), 0);
+
+    // capabilities() resolves remaining uncached tools without re-probing cached ocr
+    let all_caps = client.capabilities();
+    assert_eq!(all_caps.len(), 3);
+    assert_eq!(ocr_probes.load(Ordering::SeqCst), 2);
+    assert_eq!(trans_probes.load(Ordering::SeqCst), 1);
+    assert_eq!(fetch_probes.load(Ordering::SeqCst), 1);
+
+    // invalidate_all_capabilities clears every cached entry
+    client.invalidate_all_capabilities();
+    assert!(client.capability("fetch").unwrap().available);
+    assert_eq!(fetch_probes.load(Ordering::SeqCst), 2);
+    assert_eq!(ocr_probes.load(Ordering::SeqCst), 2);
+    assert_eq!(trans_probes.load(Ordering::SeqCst), 1);
+
+    // set_tool_command swaps built-in adapter & invalidates its cache
+    let Some(ocr_cmd) = fake_command("ocr") else {
+        return;
+    };
+    let refresh_client = PaperForgeClient::with_config(
+        ClientConfig::new().with_ocr_binary("definitely-not-a-real-paperforge-binary"),
+    );
+    assert!(!refresh_client.capability("ocr").unwrap().available);
+    refresh_client.set_tool_command("ocr", ocr_cmd).unwrap();
+    let refreshed = refresh_client.capability("ocr").unwrap();
+    assert!(refreshed.available);
+    assert_eq!(refreshed.tool_version, "0.1.0-fake");
+    let doc = refresh_client.run(&ToolRequest::new("ocr.doctor"), RunOptions::default());
+    assert_eq!(doc.status, STATUS_SUCCEEDED);
+
+    // set_tool_command rejects non-builtin tool names
+    let err = refresh_client.set_tool_command("custom", ToolCommand::new("echo"));
+    assert!(matches!(err, Err(SdkError::InvalidInput(_))));
+}
+
+#[test]
+fn artifact_hash_mode_skip_vs_always_across_adapters() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping artifact hash mode test");
+        return;
+    };
+    let temp = TempDir::new("hash-mode");
+
+    // 1. OCR parse
+    let source = temp.0.join("payload.json");
+    write_dummy(&source, b"{}");
+    let ocr_always = client.run(
+        &ToolRequest::ocr_parse(&source, temp.0.join("bundle_always"))
+            .option("provider", "preparsed"),
+        RunOptions::new().hash_mode(ArtifactHashMode::Always),
+    );
+    assert_eq!(ocr_always.status, STATUS_SUCCEEDED);
+    assert_eq!(
+        ocr_always
+            .artifact("ocr_ir")
+            .unwrap()
+            .sha256
+            .as_deref()
+            .map(str::len),
+        Some(64)
+    );
+
+    let ocr_skip = client.run(
+        &ToolRequest::ocr_parse(&source, temp.0.join("bundle_skip"))
+            .option("provider", "preparsed"),
+        RunOptions::new().hash_mode(ArtifactHashMode::Skip),
+    );
+    assert_eq!(ocr_skip.status, STATUS_SUCCEEDED);
+    assert_eq!(ocr_skip.artifact("ocr_ir").unwrap().sha256, None);
+    assert_eq!(ocr_skip.artifact("ocr_raw").unwrap().sha256, None);
+    assert_eq!(ocr_skip.artifact("markdown").unwrap().sha256, None);
+    assert_eq!(ocr_skip.artifact("ocr_manifest").unwrap().sha256, None);
+    assert!(ocr_skip.artifact("ocr_ir").unwrap().bytes.is_some());
+
+    // 2. Trans translate
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let trans_always = client.run(
+        &ToolRequest::trans_translate(&pdf, temp.0.join("trans_always")).option("provider", "mock"),
+        RunOptions::new().hash_mode(ArtifactHashMode::Always),
+    );
+    assert_eq!(trans_always.status, STATUS_SUCCEEDED);
+    assert!(trans_always
+        .artifact("translated_pdf")
+        .unwrap()
+        .sha256
+        .is_some());
+
+    let trans_skip = client.run(
+        &ToolRequest::trans_translate(&pdf, temp.0.join("trans_skip")).option("provider", "mock"),
+        RunOptions::new().hash_mode(ArtifactHashMode::Skip),
+    );
+    assert_eq!(trans_skip.status, STATUS_SUCCEEDED);
+    assert_eq!(trans_skip.artifact("translated_pdf").unwrap().sha256, None);
+    assert_eq!(trans_skip.artifact("layout_json").unwrap().sha256, None);
+    assert_eq!(
+        trans_skip.artifact("translation_json").unwrap().sha256,
+        None
+    );
+
+    // 3. Fetch search & export_citations
+    let search_always = client.run(
+        &ToolRequest::fetch_search("hash test").output_dir(temp.0.join("search_always")),
+        RunOptions::new().hash_mode(ArtifactHashMode::Always),
+    );
+    assert_eq!(search_always.status, STATUS_SUCCEEDED);
+    assert_eq!(
+        search_always
+            .artifact("search_results_json")
+            .unwrap()
+            .sha256
+            .as_deref()
+            .map(str::len),
+        Some(64)
+    );
+
+    let search_skip = client.run(
+        &ToolRequest::fetch_search("hash test").output_dir(temp.0.join("search_skip")),
+        RunOptions::new().hash_mode(ArtifactHashMode::Skip),
+    );
+    assert_eq!(search_skip.status, STATUS_SUCCEEDED);
+    assert_eq!(
+        search_skip.artifact("search_results_json").unwrap().sha256,
+        None
+    );
+
+    let cit_skip = client.run(
+        &ToolRequest::new("fetch.export_citations")
+            .input_value("identifiers", vec!["10.1000/ok"])
+            .option("format", "bib")
+            .output_dir(temp.0.join("cit_skip")),
+        RunOptions::new().hash_mode(ArtifactHashMode::Skip),
+    );
+    assert_eq!(cit_skip.status, STATUS_SUCCEEDED);
+    assert_eq!(cit_skip.artifact("citations").unwrap().sha256, None);
+}
+
+#[test]
+fn env_and_cwd_forwarding_and_precedence_across_layers() {
+    let Some(base_ocr) = fake_command("ocr") else {
+        eprintln!("python not available; skipping env/cwd forwarding test");
+        return;
+    };
+    let temp = TempDir::new("env-cwd");
+    let cmd_dir = temp.0.join("cmd_dir");
+    let run_dir = temp.0.join("run_dir");
+    fs::create_dir_all(&cmd_dir).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let ocr_cmd = base_ocr
+        .with_env("PF_TEST_LAYER", "from-cmd")
+        .with_env("PF_TEST_CMD_ONLY", "yes")
+        .with_current_dir(&cmd_dir);
+    let trans_cmd = fake_command("trans")
+        .unwrap()
+        .with_env("PF_TEST_LAYER", "from-cmd")
+        .with_current_dir(&cmd_dir);
+    let fetch_cmd = fake_command("fetch")
+        .unwrap()
+        .with_env("PF_TEST_LAYER", "from-cmd")
+        .with_current_dir(&cmd_dir);
+
+    let client = PaperForgeClient::with_config(
+        ClientConfig::new()
+            .with_ocr_command(ocr_cmd)
+            .with_trans_command(trans_cmd)
+            .with_fetch_command(fetch_cmd)
+            .with_env("PF_TEST_LAYER", "from-config")
+            .with_env("PF_TEST_CFG_ONLY", "yes")
+            .with_env("PAPERFORGE_TRANS_API_KEY", "config-key"),
+    );
+
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+
+    // 1. Default run inherits ToolCommand.current_dir and ClientConfig overrides ToolCommand.envs
+    let ocr_default = client.run(&ToolRequest::new("ocr.doctor"), RunOptions::default());
+    assert_eq!(ocr_default.status, STATUS_SUCCEEDED);
+    assert_eq!(ocr_default.metadata["env"]["PF_TEST_CMD_ONLY"], "yes");
+    assert_eq!(ocr_default.metadata["env"]["PF_TEST_CFG_ONLY"], "yes");
+    assert_eq!(ocr_default.metadata["env"]["PF_TEST_LAYER"], "from-config");
+    assert_eq!(
+        canon(Path::new(ocr_default.metadata["cwd"].as_str().unwrap())),
+        canon(&cmd_dir)
+    );
+
+    // 2. RunOptions env + cwd override ClientConfig and ToolCommand (tested on fetch.doctor)
+    let fetch_overridden = client.run(
+        &ToolRequest::new("fetch.doctor"),
+        RunOptions::new()
+            .env("PF_TEST_LAYER", "from-run")
+            .envs([("PF_TEST_RUN_ONLY", "yes")])
+            .cwd(&run_dir),
+    );
+    assert_eq!(fetch_overridden.status, STATUS_SUCCEEDED);
+    assert_eq!(
+        fetch_overridden.metadata["env"]["PF_TEST_LAYER"],
+        "from-run"
+    );
+    assert_eq!(fetch_overridden.metadata["env"]["PF_TEST_RUN_ONLY"], "yes");
+    assert_eq!(fetch_overridden.metadata["env"]["PF_TEST_CFG_ONLY"], "yes");
+    assert_eq!(
+        canon(Path::new(
+            fetch_overridden.metadata["cwd"].as_str().unwrap()
+        )),
+        canon(&run_dir)
+    );
+
+    // 3. Adapter-specific env (trans api_key option) overrides RunOptions and ClientConfig
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let out_run_key = temp.0.join("out_run_key");
+    let res_run_key = client.run(
+        &ToolRequest::trans_translate(&pdf, &out_run_key).option("provider", "mock"),
+        RunOptions::new()
+            .env("PAPERFORGE_TRANS_API_KEY", "run-key")
+            .env("PF_TEST_LAYER", "from-run")
+            .cwd(&run_dir),
+    );
+    assert_eq!(res_run_key.status, STATUS_SUCCEEDED, "{:?}", res_run_key.error);
+    assert_eq!(
+        fs::read_to_string(out_run_key.join("env_api_key.txt")).unwrap(),
+        "run-key"
+    );
+    let inv: Value = serde_json::from_str(
+        &fs::read_to_string(out_run_key.join("trans_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inv["env"]["PF_TEST_LAYER"], "from-run");
+    assert_eq!(
+        canon(Path::new(inv["cwd"].as_str().unwrap())),
+        canon(&run_dir)
+    );
+
+    let out_opt_key = temp.0.join("out_opt_key");
+    let res_opt_key = client.run(
+        &ToolRequest::trans_translate(&pdf, &out_opt_key)
+            .option("provider", "mock")
+            .option("api_key", "option-key"),
+        RunOptions::new().env("PAPERFORGE_TRANS_API_KEY", "run-key"),
+    );
+    assert_eq!(res_opt_key.status, STATUS_SUCCEEDED, "{:?}", res_opt_key.error);
+    assert_eq!(
+        fs::read_to_string(out_opt_key.join("env_api_key.txt")).unwrap(),
+        "option-key"
+    );
 }

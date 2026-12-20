@@ -22,6 +22,10 @@ def has_flag(args: list[str], flag: str) -> bool:
     return flag in args
 
 
+def test_env_snapshot() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.startswith("PF_TEST_")}
+
+
 def emit(payload: dict[str, object]) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -85,6 +89,8 @@ def ocr(tool: str, args: list[str]) -> int:
             "status": "ok",
             "providers": ["paddleocr", "mineru-api"],
             "provider_status": [],
+            "cwd": os.getcwd(),
+            "env": test_env_snapshot(),
         }
         print(json.dumps(payload, ensure_ascii=False), flush=True)
         return 0
@@ -106,6 +112,8 @@ def ocr(tool: str, args: list[str]) -> int:
                     "argv": args,
                     "provider_config_file": cfg_file,
                     "provider_config_payload": cfg_payload,
+                    "cwd": os.getcwd(),
+                    "env": test_env_snapshot(),
                 },
                 ensure_ascii=False,
             ),
@@ -189,6 +197,8 @@ def trans(tool: str, args: list[str]) -> int:
                     "base_url": arg_value(args, "--base-url"),
                     "model": arg_value(args, "--model"),
                     "output": arg_value(args, "--output"),
+                    "cwd": os.getcwd(),
+                    "env": test_env_snapshot(),
                 }
             ),
             flush=True,
@@ -214,6 +224,8 @@ def trans(tool: str, args: list[str]) -> int:
                 "argv": args,
                 "ocr_config_file": cfg_file,
                 "ocr_config_payload": cfg_payload,
+                "cwd": os.getcwd(),
+                "env": test_env_snapshot(),
             },
             ensure_ascii=False,
         ),
@@ -330,7 +342,15 @@ def fetch(tool: str, args: list[str]) -> int:
         output_dir = Path(arg_value(args, "--output-dir", ".") or ".")
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "fetch_invocation.json").write_text(
-            json.dumps({"argv": args, "no_config": no_config}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "argv": args,
+                    "no_config": no_config,
+                    "cwd": os.getcwd(),
+                    "env": test_env_snapshot(),
+                },
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
         dry_run = has_flag(args, "--dry-run")
@@ -644,6 +664,8 @@ def fetch(tool: str, args: list[str]) -> int:
                 "browser_detected": True,
                 "widget_available": True,
                 "no_config": no_config,
+                "cwd": os.getcwd(),
+                "env": test_env_snapshot(),
             }),
             flush=True,
         )

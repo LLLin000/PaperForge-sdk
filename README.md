@@ -2,12 +2,12 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/protocol-0.1.0-blue.svg)](docs/protocol.md)
-[![SDK](https://img.shields.io/badge/sdk-0.1.3-green.svg)](Cargo.toml)
+[![SDK](https://img.shields.io/badge/sdk-0.1.4-green.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产物、错误与能力发现协议。
 
-- SDK 版本：`0.1.3`
+- SDK 版本：`0.1.4`
 - 协议版本：`0.1.0`
 - 工具版本独立：`ocr` / `trans` / `fetch` 各自上报自己的版本
 - 不依赖 OCR、PDF、翻译、网络库；只依赖 `serde` / `serde_json` / `sha2` / `hex` / `thiserror`
@@ -20,7 +20,7 @@ PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产�
 
 ```toml
 [dependencies]
-paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.3" }
+paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.4" }
 ```
 
 本地开发：
@@ -154,6 +154,8 @@ let result = PaperForgeClient::new().run(
 ```
 
 事件顺序号单调递增；`event_file` 写 JSONL。`paperforge-trans` 以及支持 `--cancel-stdin` 的 `paperforge-ocr parse`、`paperforge-fetch`（`fetch.fetch`、`fetch.batch`、`fetch.search`、`fetch.render_pdf`、`fetch.export_paperforge`）均通过 `--cancel-stdin` 优雅取消（退码 `130`），其余操作在超时/取消时终止子进程。
+
+从 `0.1.3` 升级至 `0.1.4`：保持协议版本 `0.1.0` 不变，新增可插拔 `pub trait ToolAdapter`、`ClientConfig::with_enabled_tools` / `with_adapter` / `with_env`、按工具懒加载能力缓存与 `invalidate_capability` / `set_tool_command`、`probe_tool` 5 秒超时、跨平台进程树终止（process-tree kill）、`RunOptions` `envs` / `cwd` / `hash_mode`、`redact_secrets` 密钥脱敏，并放宽 schema operation 正则。
 
 从 `0.1.2` 升级至 `0.1.3`：保持协议版本 `0.1.0` 不变，新增 `fetch.batch`、`fetch.jobs`、`fetch.sessions`、`fetch.unlock`、`fetch.schools`、`fetch.export_citations` 操作，支持按需探测 `--cancel-stdin` 与 `--no-config`（全 `fetch.*` 操作新增 `no_config` 选项），并补齐 `no_oa_version` / `blocked_by_host` 错误码文档。
 

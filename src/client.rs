@@ -1,16 +1,19 @@
-//! Unified PaperForge client: capability discovery, dispatch, events, and error envelopes.
+//! Unified PaperForge client: pluggable adapters, lazy capability discovery,
+//! dispatch, events, and error envelopes.
 
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::adapters::fetch::FetchAdapter;
 use crate::adapters::ocr::OcrAdapter;
 use crate::adapters::trans::TransAdapter;
-use crate::adapters::{resolve_command, Adapter};
+use crate::adapters::{resolve_command, ToolAdapter};
+use crate::artifacts::ArtifactHashMode;
 use crate::context::RunContext;
 use crate::error::SdkError;
 use crate::events::EventEmitter;
@@ -23,12 +26,42 @@ use crate::process::ToolCommand;
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Optional overrides for tool executables. Defaults resolve PATH and env vars.
-#[derive(Debug, Clone, Default)]
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Optional overrides for tool executables, enabled built-ins, custom adapters,
+/// and default environment variables. Defaults resolve PATH and env vars.
+#[derive(Clone, Default)]
 pub struct ClientConfig {
     pub ocr_command: Option<ToolCommand>,
     pub trans_command: Option<ToolCommand>,
     pub fetch_command: Option<ToolCommand>,
+    pub enabled_tools: Option<Vec<String>>,
+    pub custom_adapters: Vec<Arc<dyn ToolAdapter>>,
+    pub default_envs: Vec<(String, String)>,
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let adapter_names: Vec<&str> = self
+            .custom_adapters
+            .iter()
+            .map(|adapter| adapter.tool_name())
+            .collect();
+        f.debug_struct("ClientConfig")
+            .field("ocr_command", &self.ocr_command)
+            .field("trans_command", &self.trans_command)
+            .field("fetch_command", &self.fetch_command)
+            .field("enabled_tools", &self.enabled_tools)
+            .field("custom_adapters", &adapter_names)
+            .field("default_envs", &self.default_envs)
+            .finish()
+    }
 }
 
 impl ClientConfig {
@@ -65,15 +98,55 @@ impl ClientConfig {
         self.fetch_command = Some(ToolCommand::new(path));
         self
     }
+
+    /// Restrict which built-in tools (`ocr`, `trans`, `fetch`) are registered.
+    /// Custom adapters added via [`Self::with_adapter`] are always registered.
+    pub fn with_enabled_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.enabled_tools = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Register a custom [`ToolAdapter`] (or override a built-in tool by name).
+    pub fn with_adapter(mut self, adapter: Arc<dyn ToolAdapter>) -> Self {
+        self.custom_adapters.push(adapter);
+        self
+    }
+
+    /// Add a default environment variable passed to every run (overridable by
+    /// [`RunOptions::env`] and adapter-specific environment variables).
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.default_envs.push((key.into(), value.into()));
+        self
+    }
+
+    /// Add multiple default environment variables passed to every run.
+    pub fn with_envs<I, K, V>(mut self, envs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.default_envs
+            .extend(envs.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
 }
 
-/// Per-run options: event callback/file, cancellation flag, and overall timeout.
+/// Per-run options: event callback/file, cancellation flag, overall timeout,
+/// environment overrides, working directory, and artifact hashing mode.
 #[derive(Default)]
 pub struct RunOptions<'a> {
     pub on_event: Option<&'a mut dyn FnMut(&Event)>,
     pub event_file: Option<PathBuf>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub timeout: Option<Duration>,
+    pub envs: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    pub hash_mode: ArtifactHashMode,
 }
 
 impl<'a> RunOptions<'a> {
@@ -100,13 +173,38 @@ impl<'a> RunOptions<'a> {
         self.timeout = Some(timeout);
         self
     }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn envs<I, K, V>(mut self, envs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.envs
+            .extend(envs.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    pub fn hash_mode(mut self, mode: ArtifactHashMode) -> Self {
+        self.hash_mode = mode;
+        self
+    }
 }
 
 pub struct PaperForgeClient {
-    ocr: OcrAdapter,
-    trans: TransAdapter,
-    fetch: FetchAdapter,
-    capabilities: OnceLock<BTreeMap<String, ToolCapability>>,
+    adapters: RwLock<BTreeMap<String, Arc<dyn ToolAdapter>>>,
+    capabilities: RwLock<BTreeMap<String, ToolCapability>>,
+    default_envs: Vec<(String, String)>,
 }
 
 impl Default for PaperForgeClient {
@@ -121,58 +219,155 @@ impl PaperForgeClient {
     }
 
     pub fn with_config(config: ClientConfig) -> Self {
-        let ocr = OcrAdapter::new(resolve_command(
-            config.ocr_command,
-            "PAPERFORGE_OCR_BIN",
-            "paperforge-ocr",
-        ));
-        let trans = TransAdapter::new(resolve_command(
-            config.trans_command,
-            "PAPERFORGE_TRANS_BIN",
-            "paperforge-trans",
-        ));
-        let fetch = FetchAdapter::new(resolve_command(
-            config.fetch_command,
-            "PAPERFORGE_FETCH_BIN",
-            "paperforge-fetch",
-        ));
+        let mut adapters: BTreeMap<String, Arc<dyn ToolAdapter>> = BTreeMap::new();
+        let is_enabled = |name: &str| match &config.enabled_tools {
+            None => true,
+            Some(allowed) => allowed.iter().any(|tool| tool == name),
+        };
+
+        if is_enabled("ocr") {
+            adapters.insert(
+                "ocr".to_string(),
+                Arc::new(OcrAdapter::new(resolve_command(
+                    config.ocr_command,
+                    "PAPERFORGE_OCR_BIN",
+                    "paperforge-ocr",
+                ))),
+            );
+        }
+        if is_enabled("trans") {
+            adapters.insert(
+                "trans".to_string(),
+                Arc::new(TransAdapter::new(resolve_command(
+                    config.trans_command,
+                    "PAPERFORGE_TRANS_BIN",
+                    "paperforge-trans",
+                ))),
+            );
+        }
+        if is_enabled("fetch") {
+            adapters.insert(
+                "fetch".to_string(),
+                Arc::new(FetchAdapter::new(resolve_command(
+                    config.fetch_command,
+                    "PAPERFORGE_FETCH_BIN",
+                    "paperforge-fetch",
+                ))),
+            );
+        }
+
+        for adapter in config.custom_adapters {
+            adapters.insert(adapter.tool_name().to_string(), adapter);
+        }
+
         Self {
-            ocr,
-            trans,
-            fetch,
-            capabilities: OnceLock::new(),
+            adapters: RwLock::new(adapters),
+            capabilities: RwLock::new(BTreeMap::new()),
+            default_envs: config.default_envs,
         }
     }
 
-    /// Discover tool availability and versions (cached; at most one `--version` probe per tool).
-    pub fn capabilities(&self) -> BTreeMap<String, ToolCapability> {
-        self.capabilities
-            .get_or_init(|| {
-                let mut map = BTreeMap::new();
-                map.insert("fetch".to_string(), self.fetch.capability());
-                map.insert("ocr".to_string(), self.ocr.capability());
-                map.insert("trans".to_string(), self.trans.capability());
-                map
-            })
-            .clone()
+    /// Return the sorted list of currently registered tool names.
+    pub fn registered_tools(&self) -> Vec<String> {
+        read_lock(&self.adapters).keys().cloned().collect()
     }
 
+    /// Discover tool availability and versions for all registered tools
+    /// (lazy per-tool cache; at most one probe per tool until invalidated).
+    pub fn capabilities(&self) -> BTreeMap<String, ToolCapability> {
+        let tools = self.registered_tools();
+        let mut out = BTreeMap::new();
+        for tool in tools {
+            if let Some(cap) = self.capability(&tool) {
+                out.insert(tool, cap);
+            }
+        }
+        out
+    }
+
+    /// Discover availability and version for a single registered tool.
+    /// Probes only `tool` (never other registered tools) and caches the result.
     pub fn capability(&self, tool: &str) -> Option<ToolCapability> {
-        self.capabilities().get(tool).cloned()
+        if let Some(cap) = read_lock(&self.capabilities).get(tool) {
+            return Some(cap.clone());
+        }
+        let adapter = read_lock(&self.adapters).get(tool).cloned()?;
+        Some(self.resolve_capability(tool, &adapter))
+    }
+
+    fn resolve_capability(&self, tool: &str, adapter: &Arc<dyn ToolAdapter>) -> ToolCapability {
+        if let Some(cap) = read_lock(&self.capabilities).get(tool) {
+            return cap.clone();
+        }
+        let cap = adapter.capability();
+        let still_current = read_lock(&self.adapters)
+            .get(tool)
+            .is_some_and(|current| Arc::ptr_eq(current, adapter));
+        if still_current {
+            write_lock(&self.capabilities).insert(tool.to_string(), cap.clone());
+        }
+        cap
+    }
+
+    /// Clear the cached capability entry for a single tool so the next query
+    /// or run re-probes it.
+    pub fn invalidate_capability(&self, tool: &str) {
+        write_lock(&self.capabilities).remove(tool);
+    }
+
+    /// Clear cached capabilities for all tools.
+    pub fn invalidate_all_capabilities(&self) {
+        write_lock(&self.capabilities).clear();
+    }
+
+    /// Register (or replace) a [`ToolAdapter`] and invalidate any cached
+    /// capability for its tool name.
+    pub fn register_adapter(&self, adapter: Arc<dyn ToolAdapter>) {
+        let name = adapter.tool_name().to_string();
+        write_lock(&self.adapters).insert(name.clone(), adapter);
+        write_lock(&self.capabilities).remove(&name);
+    }
+
+    /// Update the executable command for a built-in tool (`ocr`, `trans`, or
+    /// `fetch`) and invalidate its cached capability.
+    pub fn set_tool_command(&self, tool: &str, command: ToolCommand) -> Result<(), SdkError> {
+        let adapter: Arc<dyn ToolAdapter> = match tool {
+            "ocr" => Arc::new(OcrAdapter::new(command)),
+            "trans" => Arc::new(TransAdapter::new(command)),
+            "fetch" => Arc::new(FetchAdapter::new(command)),
+            other => {
+                return Err(SdkError::invalid(format!(
+                    "cannot set command for non-builtin tool `{other}`; use register_adapter instead"
+                )));
+            }
+        };
+        write_lock(&self.adapters).insert(tool.to_string(), adapter);
+        write_lock(&self.capabilities).remove(tool);
+        Ok(())
     }
 
     /// Execute one protocol operation. Tool failures are returned as `RunResult` envelopes.
+    /// Lazily probes only the requested tool, never other registered tools.
     pub fn run(&self, request: &ToolRequest, options: RunOptions<'_>) -> RunResult {
         let RunOptions {
             on_event,
             event_file,
             cancel,
             timeout,
+            envs,
+            cwd,
+            hash_mode,
         } = options;
         let tool = request.tool().to_string();
-        let known_tool = matches!(tool.as_str(), "ocr" | "trans" | "fetch");
-        let caps = self.capabilities();
-        let cap = caps.get(&tool).cloned();
+        let has_dot = request.operation.contains('.');
+        let adapter = if has_dot && !tool.is_empty() {
+            read_lock(&self.adapters).get(&tool).cloned()
+        } else {
+            None
+        };
+        let cap = adapter
+            .as_ref()
+            .map(|adapter| self.resolve_capability(&tool, adapter));
         let tool_version = cap
             .as_ref()
             .map(|capability| capability.tool_version.clone())
@@ -191,7 +386,7 @@ impl PaperForgeClient {
             }
         };
 
-        if !known_tool || !request.operation.contains('.') {
+        let Some(adapter) = adapter else {
             let error = ErrorInfo::new(
                 "unsupported",
                 format!("unsupported operation `{}`", request.operation),
@@ -200,13 +395,14 @@ impl PaperForgeClient {
             let (status, payload) = terminal_failure_payload(STATUS_FAILED, &error);
             emitter.emit("run", EVENT_STATE_FAILED, payload);
             return failed_result(&tool, &tool_version, &job_id, &status, error, Map::new());
-        }
+        };
 
         let Some(capability) = cap.as_ref() else {
             let error = ErrorInfo::new(
                 "unsupported",
-                format!("tool `{tool}` is not part of this SDK build"),
-            );
+                format!("tool `{tool}` is not registered in this client"),
+            )
+            .with_stage(&tool);
             let (status, payload) = terminal_failure_payload(STATUS_FAILED, &error);
             emitter.emit("run", EVENT_STATE_FAILED, payload);
             return failed_result(&tool, &tool_version, &job_id, &status, error, Map::new());
@@ -245,27 +441,22 @@ impl PaperForgeClient {
             return failed_result(&tool, &tool_version, &job_id, &status, error, Map::new());
         }
 
-        let tool_static: &'static str = match tool.as_str() {
-            "ocr" => "ocr",
-            "trans" => "trans",
-            "fetch" => "fetch",
-            _ => "",
-        };
+        let mut merged_envs = self.default_envs.clone();
+        merged_envs.extend(envs);
+
         let mut ctx = RunContext::new(
-            tool_static,
+            tool.clone(),
             tool_version.clone(),
             job_id.clone(),
             emitter,
             cancel,
             timeout,
+            merged_envs,
+            cwd,
+            hash_mode,
         );
 
-        let outcome = match tool_static {
-            "ocr" => self.ocr.run(request, &mut ctx),
-            "trans" => self.trans.run(request, &mut ctx),
-            "fetch" => self.fetch.run(request, &mut ctx),
-            _ => Err(SdkError::invalid("unknown tool")),
-        };
+        let outcome = adapter.run(request, &mut ctx);
 
         match outcome {
             Ok(mut result) => {
@@ -294,7 +485,7 @@ impl PaperForgeClient {
                 result
             }
             Err(error) => {
-                let (status, info) = error.classify(tool_static);
+                let (status, info) = error.classify(&tool);
                 let state = if status == STATUS_CANCELLED {
                     EVENT_STATE_CANCELLED
                 } else {

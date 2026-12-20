@@ -78,7 +78,7 @@
         "protocol_version": {"$ref": "#/$defs/protocolVersion"},
         "operation": {
           "type": "string",
-          "pattern": "^(ocr|trans|fetch)\\.[a-z_]+$"
+          "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_]*$"
         },
         "input": {"type": "object"},
         "output_dir": {"type": "string"},

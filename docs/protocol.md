@@ -1,7 +1,7 @@
 # PaperForge SDK Protocol 0.1.0
 
-This document is the language-neutral contract implemented by `paperforge-sdk` 0.1.3.
-The SDK version (`0.1.3`) and the protocol version (`0.1.0`) are separate from each
+This document is the language-neutral contract implemented by `paperforge-sdk` 0.1.4.
+The SDK version (`0.1.4`) and the protocol version (`0.1.0`) are separate from each
 tool's version (`ocr`, `trans`, `fetch`).
 
 ## 1. Design goals
@@ -498,6 +498,21 @@ The SDK never stores credentials and does not impose a global config file:
   written to event files, `argv` (on supporting CLIs), or result metadata by the SDK.
 
 ## 7. Versioning, compatibility, and migration
+
+### Release `0.1.4` (additive, protocol `0.1.0` unchanged)
+
+- **Pluggable adapters & client configuration**: exported `pub trait ToolAdapter` and
+  added `ClientConfig::with_enabled_tools`, `ClientConfig::with_adapter`, and
+  `ClientConfig::with_env` so hosts can register custom adapters, restrict enabled
+  tools (e.g., OCR-only mode), and configure per-client environment variables.
+- **Lazy per-tool capability cache & command updates**: replaced eager probing with
+  lazy per-tool capability caching, plus `PaperForgeClient::invalidate_capability` and
+  `PaperForgeClient::set_tool_command`.
+- **Bounded probe & cross-platform process-tree kill**: added a 5 s timeout to
+  `probe_tool` and cross-platform process-tree termination on timeout/cancellation.
+- **Execution options, redaction, and schema generalization**: added `envs`, `cwd`, and
+  `hash_mode` (`ArtifactHashMode`) to `RunOptions`, exported `redact_secrets`, and
+  generalized the JSON Schema `operation` regex.
 
 ### Release `0.1.3` (additive, protocol `0.1.0` unchanged)
 

@@ -2,7 +2,7 @@
 //!
 //! The crate is a thin, zero-tool-dependency client over the stable CLI/JSON
 //! boundaries of PaperForge-ocr, PaperForge-trans, and PaperForge-fetch.
-//! The SDK version (`0.1.3`) and the protocol version (`0.1.0`) are independent
+//! The SDK version (`0.1.4`) and the protocol version (`0.1.0`) are independent
 //! from each tool's own version; every capability/result reports the tool
 //! version that handled the request.
 
@@ -16,8 +16,11 @@ pub mod models;
 pub mod options;
 pub mod process;
 
+pub use adapters::ToolAdapter;
+pub use artifacts::ArtifactHashMode;
 pub use client::{ClientConfig, PaperForgeClient, RunOptions};
-pub use error::{PaperForgeError, SdkError};
+pub use context::RunContext;
+pub use error::{redact_secrets, PaperForgeError, SdkError};
 pub use events::{read_events, EventEmitter};
 pub use models::{
     Artifact, ErrorInfo, Event, RunResult, ToolCapability, ToolRequest, EVENT_STATE_CANCELLED,

@@ -8,8 +8,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use super::{probe_help_text, probe_tool, process_failure, Adapter};
-use crate::artifacts::{absolute_path, artifact_for_dir, artifact_for_existing, artifact_for_file};
+use super::{probe_help_text, probe_tool, process_failure, ToolAdapter};
+use crate::artifacts::{
+    absolute_path, artifact_for_dir, artifact_for_existing_with_mode, artifact_for_file_with_mode,
+    ArtifactHashMode,
+};
 use crate::context::RunContext;
 use crate::error::SdkError;
 use crate::models::{
@@ -20,7 +23,9 @@ use crate::options::{
     input_path, input_string, input_string_list, opt_bool, opt_i64, opt_string, opt_string_list,
     opt_u64, reject_unknown,
 };
-use crate::process::{run_capture, run_process, ProcessOutput, ToolCommand};
+use crate::process::{
+    run_capture, run_capture_in_dir, run_process_in_dir, ProcessOutput, ToolCommand,
+};
 
 const FETCH_OPERATIONS: &[&str] = &[
     "fetch.search",
@@ -220,7 +225,8 @@ impl FetchAdapter {
             ctx.cancel.clone(),
             ctx.timeout,
             supports_cancel_stdin,
-            &[],
+            &ctx.envs,
+            ctx.cwd.as_deref(),
         )?;
         check_process("fetch.search", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
@@ -247,15 +253,18 @@ impl FetchAdapter {
             fs::create_dir_all(output_dir)?;
             let path = output_dir.join("search.json");
             fs::write(&path, serde_json::to_string_pretty(&payload)?)?;
-            artifacts.push(artifact_for_file(
+            artifacts.push(artifact_for_file_with_mode(
                 "search_results_json",
                 &path,
                 "application/json",
                 Map::new(),
+                ctx.hash_mode,
             )?);
         }
         if let Some(path) = out_path.as_deref() {
-            if let Some(artifact) = artifact_for_existing("identifier_queue", path, "text/plain")? {
+            if let Some(artifact) =
+                artifact_for_existing_with_mode("identifier_queue", path, "text/plain", ctx.hash_mode)?
+            {
                 artifacts.push(artifact);
             }
         }
@@ -368,6 +377,8 @@ impl FetchAdapter {
         let mut parse_warnings: Vec<String> = Vec::new();
         let cancel = ctx.cancel.clone();
         let timeout = ctx.timeout;
+        let envs = ctx.envs.clone();
+        let cwd = ctx.cwd.clone();
         let output = {
             let emitter = &mut ctx.emitter;
             let mut on_line = |line: &str| {
@@ -394,12 +405,13 @@ impl FetchAdapter {
                     Err(_) => parse_warnings.push(format!("unparsed fetch output line: {trimmed}")),
                 }
             };
-            run_process(
+            run_process_in_dir(
                 &mut command,
                 cancel,
                 timeout,
                 supports_cancel_stdin,
-                &[],
+                &envs,
+                cwd.as_deref(),
                 &mut on_line,
             )?
         };
@@ -517,6 +529,8 @@ impl FetchAdapter {
         let mut parse_warnings: Vec<String> = Vec::new();
         let cancel = ctx.cancel.clone();
         let timeout = ctx.timeout;
+        let envs = ctx.envs.clone();
+        let cwd = ctx.cwd.clone();
         let output = {
             let emitter = &mut ctx.emitter;
             let mut on_line = |line: &str| {
@@ -543,12 +557,13 @@ impl FetchAdapter {
                     Err(_) => parse_warnings.push(format!("unparsed batch output line: {trimmed}")),
                 }
             };
-            run_process(
+            run_process_in_dir(
                 &mut command,
                 cancel,
                 timeout,
                 supports_cancel_stdin,
-                &[],
+                &envs,
+                cwd.as_deref(),
                 &mut on_line,
             )?
         };
@@ -623,7 +638,8 @@ impl FetchAdapter {
             ctx.cancel.clone(),
             ctx.timeout,
             supports_cancel_stdin,
-            &[],
+            &ctx.envs,
+            ctx.cwd.as_deref(),
         )?;
         check_process("fetch.render_pdf", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
@@ -643,7 +659,7 @@ impl FetchAdapter {
                 rendered_path.display()
             )));
         }
-        let artifact = render_artifact(&rendered_path, payload_obj)?;
+        let artifact = render_artifact(&rendered_path, payload_obj, ctx.hash_mode)?;
         let metadata = payload_obj.clone();
         let mut done = Map::new();
         done.insert("path".to_string(), Value::String(rendered.to_string()));
@@ -719,7 +735,8 @@ impl FetchAdapter {
             ctx.cancel.clone(),
             ctx.timeout,
             supports_cancel_stdin,
-            &[],
+            &ctx.envs,
+            ctx.cwd.as_deref(),
         )?;
         check_process("fetch.export_paperforge", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
@@ -751,13 +768,14 @@ impl FetchAdapter {
                     &manifest_path,
                     "application/json",
                     Map::new(),
+                    ctx.hash_mode,
                 )?;
             }
         }
         if let Some(items) = payload_obj.get("items").and_then(Value::as_array) {
             for item in items {
                 if let Some(object) = item.as_object() {
-                    push_export_item_artifacts(object, &mut artifacts, &mut seen)?;
+                    push_export_item_artifacts(object, &mut artifacts, &mut seen, ctx.hash_mode)?;
                 }
             }
         }
@@ -828,7 +846,13 @@ impl FetchAdapter {
         ctx.emit("doctor", EVENT_STATE_STARTED, started);
         let mut command = self.build_command(&request.options)?;
         command.arg("doctor").arg("--json");
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         if output.cancelled || output.returncode == Some(130) {
             return Err(SdkError::Cancelled("fetch.doctor cancelled".to_string()));
         }
@@ -943,7 +967,13 @@ impl FetchAdapter {
         }
         command.arg("--json");
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         check_process("fetch.jobs", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
             SdkError::internal(format!("fetch.jobs returned invalid JSON: {error}"))
@@ -1015,7 +1045,13 @@ impl FetchAdapter {
         }
         command.arg("--json");
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         check_process("fetch.sessions", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
             SdkError::internal(format!("fetch.sessions returned invalid JSON: {error}"))
@@ -1106,7 +1142,13 @@ impl FetchAdapter {
         }
         command.arg("--json");
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         check_process("fetch.unlock", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
             SdkError::internal(format!("fetch.unlock returned invalid JSON: {error}"))
@@ -1119,7 +1161,7 @@ impl FetchAdapter {
         let mut artifacts = Vec::new();
         let mut seen = HashSet::new();
         if let Some(result_val) = payload_obj.get("result") {
-            push_fetch_result_artifacts(result_val, &mut artifacts, &mut seen)?;
+            push_fetch_result_artifacts(result_val, &mut artifacts, &mut seen, ctx.hash_mode)?;
         }
 
         let ok = payload_obj
@@ -1203,7 +1245,13 @@ impl FetchAdapter {
             }
         }
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         check_process("fetch.schools", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
             SdkError::internal(format!("fetch.schools returned invalid JSON: {error}"))
@@ -1335,7 +1383,13 @@ impl FetchAdapter {
             command.arg("--out").arg(path);
         }
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_in_dir(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            &ctx.envs,
+            ctx.cwd.as_deref(),
+        )?;
         check_process("fetch.export_citations", output)?;
 
         let mut artifacts = Vec::new();
@@ -1353,7 +1407,8 @@ impl FetchAdapter {
             }
             let mut art_meta = Map::new();
             art_meta.insert("format".to_string(), Value::String(cli_format.to_string()));
-            let artifact = artifact_for_file("citations", path, media_type, art_meta)?;
+            let artifact =
+                artifact_for_file_with_mode("citations", path, media_type, art_meta, ctx.hash_mode)?;
             let abs = artifact.path.to_string_lossy().into_owned();
             metadata.insert("path".to_string(), Value::String(abs.clone()));
             done.insert("path".to_string(), Value::String(abs));
@@ -1369,7 +1424,11 @@ impl FetchAdapter {
     }
 }
 
-impl Adapter for FetchAdapter {
+impl ToolAdapter for FetchAdapter {
+    fn tool_name(&self) -> &str {
+        "fetch"
+    }
+
     fn capability(&self) -> ToolCapability {
         probe_tool("fetch", &self.command, FETCH_OPERATIONS)
     }
@@ -1409,10 +1468,19 @@ fn run_capture_with_cancel_stdin(
     timeout: Option<Duration>,
     cancel_stdin: bool,
     envs: &[(String, String)],
+    cwd: Option<&Path>,
 ) -> Result<(ProcessOutput, String), SdkError> {
     let mut lines = Vec::new();
     let mut on_line = |line: &str| lines.push(line.to_string());
-    let output = run_process(command, cancel, timeout, cancel_stdin, envs, &mut on_line)?;
+    let output = run_process_in_dir(
+        command,
+        cancel,
+        timeout,
+        cancel_stdin,
+        envs,
+        cwd,
+        &mut on_line,
+    )?;
     Ok((output, lines.join("\n")))
 }
 
@@ -1465,7 +1533,7 @@ fn finalize_paper_results(
                 message
             ));
         }
-        push_fetch_result_artifacts(result, &mut artifacts, &mut seen)?;
+        push_fetch_result_artifacts(result, &mut artifacts, &mut seen, ctx.hash_mode)?;
     }
 
     let total = results.len();
@@ -1629,6 +1697,7 @@ fn artifact_with_hint(
     media_type: &str,
     raw: Option<&Map<String, Value>>,
     metadata: Map<String, Value>,
+    hash_mode: ArtifactHashMode,
 ) -> Result<Option<Artifact>, SdkError> {
     if !path.is_file() {
         return Ok(None);
@@ -1642,16 +1711,24 @@ fn artifact_with_hint(
         .map(ToString::to_string);
     if raw_bytes.is_some() || raw_sha.is_some() {
         let metadata_fs = fs::metadata(path)?;
+        let sha256 = match hash_mode {
+            ArtifactHashMode::Always | ArtifactHashMode::MissingOnly => {
+                raw_sha.or_else(|| crate::artifacts::sha256_file(path).ok())
+            }
+            ArtifactHashMode::Skip => raw_sha,
+        };
         Ok(Some(Artifact {
             role: role.to_string(),
             path: absolute_path(path)?,
             media_type: media_type.to_string(),
             bytes: Some(raw_bytes.unwrap_or(metadata_fs.len())),
-            sha256: raw_sha.or_else(|| crate::artifacts::sha256_file(path).ok()),
+            sha256,
             metadata,
         }))
     } else {
-        Ok(Some(artifact_for_file(role, path, media_type, metadata)?))
+        Ok(Some(artifact_for_file_with_mode(
+            role, path, media_type, metadata, hash_mode,
+        )?))
     }
 }
 
@@ -1678,8 +1755,9 @@ fn push_existing_artifact(
     path: &Path,
     media_type: &str,
     metadata: Map<String, Value>,
+    hash_mode: ArtifactHashMode,
 ) -> Result<(), SdkError> {
-    let artifact = artifact_with_hint(role, path, media_type, None, metadata)?;
+    let artifact = artifact_with_hint(role, path, media_type, None, metadata, hash_mode)?;
     push_unique(artifacts, seen, artifact);
     Ok(())
 }
@@ -1688,6 +1766,7 @@ fn push_fetch_result_artifacts(
     result: &Value,
     artifacts: &mut Vec<Artifact>,
     seen: &mut HashSet<(String, String)>,
+    hash_mode: ArtifactHashMode,
 ) -> Result<(), SdkError> {
     let Some(object) = result.as_object() else {
         return Ok(());
@@ -1711,6 +1790,7 @@ fn push_fetch_result_artifacts(
                 media_type,
                 Some(artifact_obj),
                 metadata,
+                hash_mode,
             )?;
             push_unique(artifacts, seen, artifact);
         }
@@ -1722,8 +1802,14 @@ fn push_fetch_result_artifacts(
             ("fulltext_md_path", "markdown", "text/markdown"),
         ] {
             if let Some(path) = fmt.get(key).and_then(Value::as_str) {
-                let artifact =
-                    artifact_with_hint(role, &PathBuf::from(path), media_type, None, Map::new())?;
+                let artifact = artifact_with_hint(
+                    role,
+                    &PathBuf::from(path),
+                    media_type,
+                    None,
+                    Map::new(),
+                    hash_mode,
+                )?;
                 push_unique(artifacts, seen, artifact);
             }
         }
@@ -1735,6 +1821,7 @@ fn push_fetch_result_artifacts(
                     "application/octet-stream",
                     None,
                     Map::new(),
+                    hash_mode,
                 )?;
                 push_unique(artifacts, seen, artifact);
             }
@@ -1747,6 +1834,7 @@ fn push_export_item_artifacts(
     item: &Map<String, Value>,
     artifacts: &mut Vec<Artifact>,
     seen: &mut HashSet<(String, String)>,
+    hash_mode: ArtifactHashMode,
 ) -> Result<(), SdkError> {
     let mut base_meta = Map::new();
     for key in ["key", "doi", "pmid", "pmcid", "arxiv_id", "title", "year"] {
@@ -1761,6 +1849,7 @@ fn push_export_item_artifacts(
             "application/octet-stream",
             Some(item),
             base_meta.clone(),
+            hash_mode,
         )?;
         push_unique(artifacts, seen, artifact);
     }
@@ -1788,6 +1877,7 @@ fn push_export_item_artifacts(
             "application/pdf",
             Some(&raw),
             meta,
+            hash_mode,
         )?;
         push_unique(artifacts, seen, artifact);
     }
@@ -1807,6 +1897,7 @@ fn push_export_item_artifacts(
                 media_type,
                 None,
                 base_meta.clone(),
+                hash_mode,
             )?;
             push_unique(artifacts, seen, artifact);
         }
@@ -1819,6 +1910,7 @@ fn push_export_item_artifacts(
                 "application/octet-stream",
                 None,
                 base_meta.clone(),
+                hash_mode,
             )?;
             push_unique(artifacts, seen, artifact);
         }
@@ -1826,7 +1918,11 @@ fn push_export_item_artifacts(
     Ok(())
 }
 
-fn render_artifact(path: &Path, payload: &Map<String, Value>) -> Result<Artifact, SdkError> {
+fn render_artifact(
+    path: &Path,
+    payload: &Map<String, Value>,
+    hash_mode: ArtifactHashMode,
+) -> Result<Artifact, SdkError> {
     let mut metadata = Map::new();
     for key in ["filename", "engine", "verification"] {
         if let Some(value) = payload.get(key) {
@@ -1840,16 +1936,22 @@ fn render_artifact(path: &Path, payload: &Map<String, Value>) -> Result<Artifact
     let raw_bytes = payload.get("bytes").and_then(Value::as_u64);
     if raw_sha.is_some() || raw_bytes.is_some() {
         let metadata_fs = fs::metadata(path)?;
+        let sha256 = match hash_mode {
+            ArtifactHashMode::Always | ArtifactHashMode::MissingOnly => {
+                raw_sha.or_else(|| crate::artifacts::sha256_file(path).ok())
+            }
+            ArtifactHashMode::Skip => raw_sha,
+        };
         Ok(Artifact {
             role: "generated_pdf".to_string(),
             path: absolute_path(path)?,
             media_type: "application/pdf".to_string(),
             bytes: Some(raw_bytes.unwrap_or(metadata_fs.len())),
-            sha256: raw_sha.or_else(|| crate::artifacts::sha256_file(path).ok()),
+            sha256,
             metadata,
         })
     } else {
-        artifact_for_file("generated_pdf", path, "application/pdf", metadata)
+        artifact_for_file_with_mode("generated_pdf", path, "application/pdf", metadata, hash_mode)
     }
 }
 
