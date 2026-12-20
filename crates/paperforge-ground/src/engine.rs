@@ -23,7 +23,15 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-const NOISE_ROLES: &[&str] = &["noise", "header", "footer", "page_number"];
+const NOISE_ROLES: &[&str] = &[
+    "noise",
+    "header",
+    "footer",
+    "page_number",
+    "page_header",
+    "page_footer",
+    "watermark",
+];
 
 /// Error returned when loading grounding inputs or when a non-strict query cannot ground.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +72,7 @@ impl From<serde_json::Error> for GroundError {
 pub struct CharBox {
     #[serde(alias = "c")]
     pub text: String,
+    #[serde(deserialize_with = "de_bbox")]
     pub bbox: [f64; 4],
 }
 
@@ -72,6 +81,7 @@ pub struct CharBox {
 pub struct LineBox {
     #[serde(default)]
     pub text: String,
+    #[serde(deserialize_with = "de_bbox")]
     pub bbox: [f64; 4],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chars: Vec<CharBox>,
@@ -88,7 +98,7 @@ pub struct GroundBlock {
     pub role: String,
     #[serde(default)]
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_bbox")]
     pub bbox: Option<[f64; 4]>,
     #[serde(default)]
     pub page_width: Option<f64>,
@@ -106,6 +116,28 @@ pub struct GroundBlock {
 
 fn default_page() -> u32 {
     1
+}
+
+fn de_bbox<'de, D>(deserializer: D) -> Result<[f64; 4], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    parse_bbox_value(&val)
+        .ok_or_else(|| serde::de::Error::custom("expected bbox as [x0,y0,x1,y1] or {x0,y0,x1,y1}"))
+}
+
+fn de_opt_bbox<'de, D>(deserializer: D) -> Result<Option<[f64; 4]>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    parse_bbox_value(&val)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("expected bbox as [x0,y0,x1,y1] or {x0,y0,x1,y1}"))
 }
 
 fn de_string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -2754,13 +2786,16 @@ pub fn parse_inventory_value(root: &Value, kind: ObjectKind) -> Vec<ObjectEntry>
                 continue;
             };
             let id = extract_inventory_id(obj, kind);
-            let label = obj
+            let mut label = obj
                 .get("label")
                 .or_else(|| obj.get("object_label"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim()
                 .to_owned();
+            if label.is_empty() {
+                label = synthesize_inventory_label(obj, kind);
+            }
             let caption_text = obj
                 .get("caption_text")
                 .or_else(|| obj.get("caption"))
@@ -2777,10 +2812,17 @@ pub fn parse_inventory_value(root: &Value, kind: ObjectKind) -> Vec<ObjectEntry>
                 .to_owned();
             let page_width = obj.get("page_width").and_then(Value::as_f64);
             let page_height = obj.get("page_height").and_then(Value::as_f64);
+            let status = obj
+                .get("association_status")
+                .or_else(|| obj.get("status"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| status_lbl.to_owned());
             let confidence = obj
                 .get("confidence")
                 .and_then(Value::as_f64)
-                .unwrap_or(if status_lbl == "matched" { 1.0 } else { 0.7 });
+                .unwrap_or(if status == "matched" { 1.0 } else { 0.7 });
             let caption_block_id = obj
                 .get("legend_block_id")
                 .or_else(|| obj.get("caption_block_id"))
@@ -2800,16 +2842,17 @@ pub fn parse_inventory_value(root: &Value, kind: ObjectKind) -> Vec<ObjectEntry>
                     asset_block_ids.push(aid);
                 }
             }
-            let associated_text_block_ids = obj
-                .get("associated_text_block_ids")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(value_to_string)
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut associated_text_block_ids: Vec<String> = Vec::new();
+            for key in ["associated_text_block_ids", "inner_text_block_ids"] {
+                if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                    for v in arr {
+                        let s = value_to_string(v);
+                        if !s.is_empty() && !associated_text_block_ids.contains(&s) {
+                            associated_text_block_ids.push(s);
+                        }
+                    }
+                }
+            }
 
             out.push(ObjectEntry {
                 id,
@@ -2822,7 +2865,7 @@ pub fn parse_inventory_value(root: &Value, kind: ObjectKind) -> Vec<ObjectEntry>
                 caption_text,
                 section_path,
                 confidence,
-                status: status_lbl.to_owned(),
+                status,
                 caption_block_id,
                 asset_block_ids,
                 associated_text_block_ids,
@@ -2865,8 +2908,38 @@ fn extract_inventory_id(obj: &Map<String, Value>, kind: ObjectKind) -> String {
     String::new()
 }
 
+fn synthesize_inventory_label(obj: &Map<String, Value>, kind: ObjectKind) -> String {
+    match kind {
+        ObjectKind::Figure => {
+            if let Some(num) = obj.get("figure_number").map(value_to_string) {
+                if !num.is_empty() {
+                    return format!("Figure {num}");
+                }
+            }
+        }
+        ObjectKind::Table => {
+            if let Some(num) = obj
+                .get("table_number")
+                .or_else(|| obj.get("formal_table_number"))
+                .map(value_to_string)
+            {
+                if !num.is_empty() {
+                    return format!("Table {num}");
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn extract_inventory_bbox(obj: &Map<String, Value>, page_no: u32) -> Option<[f64; 4]> {
-    for key in ["cluster_bbox", "crop_bbox", "bbox", "asset_bbox"] {
+    for key in [
+        "cluster_bbox",
+        "crop_bbox",
+        "bbox",
+        "asset_bbox",
+        "render_bbox",
+    ] {
         if let Some(r) = obj.get(key).and_then(parse_bbox_value) {
             return Some(r);
         }
@@ -2907,16 +2980,28 @@ fn extract_inventory_bbox(obj: &Map<String, Value>, page_no: u32) -> Option<[f64
 }
 
 fn parse_bbox_value(val: &Value) -> Option<[f64; 4]> {
-    let arr = val.as_array()?;
-    if arr.len() < 4 {
-        return None;
+    if let Some(arr) = val.as_array() {
+        if arr.len() < 4 {
+            return None;
+        }
+        let coords = [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ];
+        return coords.iter().all(|v| v.is_finite()).then_some(coords);
     }
-    Some([
-        arr[0].as_f64()?,
-        arr[1].as_f64()?,
-        arr[2].as_f64()?,
-        arr[3].as_f64()?,
-    ])
+    if let Some(obj) = val.as_object() {
+        let coords = [
+            obj.get("x0")?.as_f64()?,
+            obj.get("y0")?.as_f64()?,
+            obj.get("x1")?.as_f64()?,
+            obj.get("y1")?.as_f64()?,
+        ];
+        return coords.iter().all(|v| v.is_finite()).then_some(coords);
+    }
+    None
 }
 
 /// Expose CJK check for callers or tests inspecting normalization boundaries.

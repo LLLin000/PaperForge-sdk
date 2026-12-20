@@ -1,10 +1,11 @@
 use paperforge_ground::{
     append_events, compact_jsonl_if_needed, load_active_annotations_with_diagnostics,
-    load_protocol_sidecar, parse_inventory_value, AnnotationAuthor, AnnotationColor,
-    AnnotationEvent, AnnotationIntent, AnnotationKind, AnnotationPatch, AnnotationRecord,
-    AnnotationStyle, DocumentBlock, DocumentIR, GroundBlock, GroundRequest, GroundStage,
-    GroundStatus, GroundingHit, GroundingIndex, LineBox, ObjectEntry, ObjectKind,
-    COMPACT_MIN_LINES, VALID_AUTHORS, VALID_COLORS, VALID_INTENTS, VALID_KINDS,
+    load_blocks_jsonl, load_inventory_json, load_protocol_sidecar, parse_inventory_value,
+    AnnotationAuthor, AnnotationColor, AnnotationEvent, AnnotationIntent, AnnotationKind,
+    AnnotationPatch, AnnotationRecord, AnnotationStyle, CharBox, DocumentBlock, DocumentIR,
+    GroundBlock, GroundRequest, GroundStage, GroundStatus, GroundingHit, GroundingIndex, LineBox,
+    ObjectEntry, ObjectKind, COMPACT_MIN_LINES, VALID_AUTHORS, VALID_COLORS, VALID_INTENTS,
+    VALID_KINDS,
 };
 use serde_json::json;
 use std::fs;
@@ -667,4 +668,324 @@ fn bench_1000_quotes_over_500_blocks() {
         "[bench] 500 blocks index build: {build_ms:.2} ms | 1,000 quotes total: {total_ms:.2} ms | {us_per_quote:.2} us/quote | exact_hits: {exact_hits}/1000"
     );
     assert_eq!(exact_hits, 1000, "all 1000 quotes should ground accurately");
+}
+
+#[test]
+fn loads_paperforge_ocr_rs_space_bbox_blocks_and_inventories() {
+    let dir = std::env::temp_dir().join(format!("pf_ground_ocr_rs_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let derived = dir.join("derived");
+    fs::create_dir_all(&derived).unwrap();
+
+    // Exact wire shape emitted by paperforge-ocr-export::bundle::structured_block_rows
+    let blocks_jsonl = [
+        json!({
+            "doc_id": "af2_full",
+            "block_id": "b1",
+            "page": 1,
+            "text": "Journal Header — Preprint 2026 Figure 1. Distractor running header.",
+            "bbox": { "x0": 0.05, "y0": 0.02, "x1": 0.95, "y1": 0.05, "space": "page_normalized" },
+            "role": "page_header",
+            "zone": "frontmatter",
+            "reading_order": 0,
+            "_object_owner_id": null,
+            "_object_owner_family": null,
+            "_object_association_reason": null,
+            "_object_consumed": false,
+            "heading_level": null,
+            "confidence": 0.99
+        }),
+        json!({
+            "doc_id": "af2_full",
+            "block_id": "b2",
+            "page": 1,
+            "text": "AlphaFold predicts protein structures with atomic accuracy even where no similar structure is known.",
+            "bbox": { "x0": 0.08, "y0": 0.14, "x1": 0.48, "y1": 0.24, "space": "page_normalized" },
+            "role": "body_paragraph",
+            "zone": "body",
+            "reading_order": 1,
+            "_object_owner_id": null,
+            "_object_owner_family": null,
+            "_object_association_reason": null,
+            "_object_consumed": false,
+            "heading_level": null,
+            "confidence": 0.98
+        }),
+        json!({
+            "doc_id": "af2_full",
+            "block_id": "b3",
+            "page": 2,
+            "text": "Page 2 Footer",
+            "bbox": { "x0": 0.4, "y0": 0.95, "x1": 0.6, "y1": 0.98, "space": "page_normalized" },
+            "role": "page_footer",
+            "zone": "body",
+            "reading_order": 2,
+            "_object_owner_id": null,
+            "_object_owner_family": null,
+            "_object_association_reason": null,
+            "_object_consumed": false,
+            "heading_level": null,
+            "confidence": 0.99
+        }),
+        json!({
+            "doc_id": "af2_full",
+            "block_id": "b4",
+            "page": 2,
+            "text": "Watermark DRAFT",
+            "bbox": { "x0": 0.2, "y0": 0.4, "x1": 0.8, "y1": 0.6, "space": "page_normalized" },
+            "role": "watermark",
+            "zone": "body",
+            "reading_order": 3,
+            "_object_owner_id": null,
+            "_object_owner_family": null,
+            "_object_association_reason": null,
+            "_object_consumed": false,
+            "heading_level": null,
+            "confidence": 0.95
+        }),
+        // Legacy Python array bbox block mixed in the same file (pdf_user coords with page dims)
+        json!({
+            "block_id": "legacy_5",
+            "page": 3,
+            "role": "body",
+            "text": "Legacy Python array bounding box compatibility remains completely intact.",
+            "bbox": [100.0, 200.0, 500.0, 260.0],
+            "page_width": 1000.0,
+            "page_height": 1000.0,
+            "section_path": ["Discussion"]
+        }),
+        // Malformed bbox line must be skipped without breaking valid lines
+        json!({
+            "block_id": "bad_bbox",
+            "page": 1,
+            "role": "body_paragraph",
+            "text": "Should be skipped cleanly.",
+            "bbox": { "x0": 0.1, "y0": 0.2 }
+        }),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let blocks_path = derived.join("blocks.structured.jsonl");
+    fs::write(&blocks_path, blocks_jsonl).unwrap();
+
+    // Exact wire shape emitted by paperforge-ocr-export::bundle::figure_inventory_json
+    let fig_inv_path = derived.join("figure_inventory.json");
+    fs::write(
+        &fig_inv_path,
+        serde_json::to_string(&json!({
+            "matched_figures": [
+                {
+                    "figure_id": "fig_001",
+                    "figure_number": 1,
+                    "page": 2,
+                    "legend_block_id": "b10",
+                    "asset_block_ids": ["b9"],
+                    "inner_text_block_ids": ["b11", "b12"],
+                    "text": "Figure 1. Architecture of Evoformer blocks.",
+                    "crop_bbox": { "x0": 0.08, "y0": 0.10, "x1": 0.92, "y1": 0.50, "space": "page_normalized" },
+                    "image_path": "exports/assets/fig_001.png",
+                    "association_status": "matched",
+                    "confidence": 0.97
+                },
+                {
+                    // Opaque ID with HOLD status — must resolve via synthesized "Figure 2" label
+                    "figure_id": "cluster_alpha",
+                    "figure_number": 2,
+                    "page": 4,
+                    "legend_block_id": "b20",
+                    "asset_block_ids": ["b19"],
+                    "inner_text_block_ids": ["b21"],
+                    "text": "Figure 2. Predicted aligned error matrix.",
+                    "crop_bbox": { "x0": 0.10, "y0": 0.20, "x1": 0.85, "y1": 0.65, "space": "page_normalized" },
+                    "image_path": null,
+                    "association_status": "HOLD",
+                    "confidence": 0.72
+                }
+            ],
+            "ledger_snapshot": { "conflict_count": 0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Exact wire shape emitted by paperforge-ocr-export::bundle::table_inventory_json
+    let tbl_inv_path = derived.join("table_inventory.json");
+    fs::write(
+        &tbl_inv_path,
+        serde_json::to_string(&json!({
+            "tables": [
+                {
+                    "table_id": "tbl_001",
+                    "table_number": 1,
+                    "page": 3,
+                    "caption_block_id": "b30",
+                    "asset_block_ids": ["b31"],
+                    "caption_text": "Table 1. CASP14 accuracy summary.",
+                    "crop_bbox": { "x0": 0.06, "y0": 0.15, "x1": 0.94, "y1": 0.42, "space": "page_normalized" },
+                    "assistive_text": "<table><tr><td>GDT</td><td>92.4</td></tr></table>",
+                    "has_asset": true,
+                    "status": "matched",
+                    "confidence": 0.96
+                },
+                {
+                    // Opaque ID resolved via synthesized "Table 2" label and render_bbox fallback
+                    "table_id": "t_opaque",
+                    "table_number": 2,
+                    "page": 5,
+                    "caption_block_id": "b40",
+                    "asset_block_ids": ["b41"],
+                    "caption_text": "Table 2. Ablation study.",
+                    "render_bbox": [60.0, 200.0, 940.0, 500.0],
+                    "page_width": 1000.0,
+                    "page_height": 1000.0,
+                    "has_asset": true,
+                    "status": "matched"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let blocks = load_blocks_jsonl(&blocks_path).unwrap();
+    assert_eq!(
+        blocks.len(),
+        5,
+        "5 valid blocks loaded, 1 malformed skipped"
+    );
+    assert_eq!(blocks[1].bbox, Some([0.08, 0.14, 0.48, 0.24]));
+    assert_eq!(blocks[4].bbox, Some([100.0, 200.0, 500.0, 260.0]));
+
+    let mut objs = load_inventory_json(&fig_inv_path, ObjectKind::Figure).unwrap();
+    assert_eq!(objs.len(), 2);
+    assert_eq!(objs[0].label, "Figure 1");
+    assert_eq!(objs[0].status, "matched");
+    assert_eq!(objs[0].associated_text_block_ids, vec!["b11", "b12"]);
+    assert_eq!(objs[1].label, "Figure 2");
+    assert_eq!(objs[1].status, "hold");
+
+    let tbls = load_inventory_json(&tbl_inv_path, ObjectKind::Table).unwrap();
+    assert_eq!(tbls.len(), 2);
+    assert_eq!(tbls[0].label, "Table 1");
+    assert_eq!(tbls[0].bbox, [0.06, 0.15, 0.94, 0.42]);
+    assert_eq!(tbls[1].label, "Table 2");
+    assert_eq!(tbls[1].status, "matched");
+    objs.extend(tbls);
+
+    let idx = GroundingIndex::build(blocks, objs);
+    assert_eq!(idx.block_count(), 5);
+    assert_eq!(idx.object_count(), 4);
+
+    // Quote grounding on paperforge-ocr-rs SpaceBBox block
+    let q_rs = idx
+        .ground(&GroundRequest::quote(
+            "predicts protein structures with atomic accuracy",
+        ))
+        .unwrap();
+    assert_eq!(q_rs.status, GroundStatus::Exact);
+    assert_eq!(q_rs.stage, GroundStage::ExactSentence);
+    assert_eq!(q_rs.page, 1);
+    assert_eq!(q_rs.anchor_id, "b2");
+    assert!(q_rs.rects[0].iter().all(|&v| (0.0..=1.0).contains(&v)));
+
+    // Quote grounding on legacy array bbox block
+    let q_legacy = idx
+        .ground(&GroundRequest::quote(
+            "Legacy Python array bounding box compatibility",
+        ))
+        .unwrap();
+    assert_eq!(q_legacy.status, GroundStatus::Exact);
+    assert_eq!(q_legacy.page, 3);
+    assert_eq!(q_legacy.anchor_id, "legacy_5");
+
+    // Object grounding: Figure 1, opaque Figure 2, Table 1, opaque Table 2
+    let f1 = idx.ground_object("Fig. 1", None).unwrap();
+    assert_eq!(f1.stage, GroundStage::ExactObject);
+    assert_eq!(f1.page, 2);
+    assert_eq!(f1.figure_id, "fig_001");
+    assert_eq!(f1.rects, vec![[0.08, 0.1, 0.92, 0.5]]);
+
+    let f2 = idx.ground_object("Figure 2", None).unwrap();
+    assert_eq!(f2.stage, GroundStage::ExactObject);
+    assert_eq!(f2.page, 4);
+    assert_eq!(f2.figure_id, "cluster_alpha");
+    assert_eq!(f2.rects, vec![[0.1, 0.2, 0.85, 0.65]]);
+
+    let t1 = idx.ground_object("Table 1", None).unwrap();
+    assert_eq!(t1.stage, GroundStage::ExactObject);
+    assert_eq!(t1.page, 3);
+    assert_eq!(t1.rects, vec![[0.06, 0.15, 0.94, 0.42]]);
+
+    let t2 = idx.ground_object("tbl-2", None).unwrap();
+    assert_eq!(t2.stage, GroundStage::ExactObject);
+    assert_eq!(t2.page, 5);
+    assert_eq!(t2.rects, vec![[0.06, 0.2, 0.94, 0.5]]);
+
+    // Running page_header/page_footer/watermark skipped in caption fallback
+    let missing_fig = idx.ground_object("Figure 99", None);
+    assert!(missing_fig.is_err());
+
+    // LineBox and CharBox also accept SpaceBBox JSON objects
+    let line_blk: GroundBlock = serde_json::from_value(json!({
+        "block_id": "lb1",
+        "page": 1,
+        "role": "body_paragraph",
+        "text": "abc",
+        "bbox": { "x0": 0.1, "y0": 0.2, "x1": 0.5, "y1": 0.3, "space": "page_normalized" },
+        "lines": [{
+            "text": "abc",
+            "bbox": { "x0": 0.1, "y0": 0.2, "x1": 0.5, "y1": 0.25, "space": "page_normalized" },
+            "chars": [{
+                "text": "a",
+                "bbox": { "x0": 0.1, "y0": 0.2, "x1": 0.2, "y1": 0.25, "space": "page_normalized" }
+            }]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(line_blk.lines[0].bbox, [0.1, 0.2, 0.5, 0.25]);
+    assert_eq!(
+        line_blk.lines[0].chars[0],
+        CharBox {
+            text: "a".into(),
+            bbox: [0.1, 0.2, 0.2, 0.25],
+        }
+    );
+
+    // Hit grounding skips page_header/page_footer/watermark
+    let hdr_only_hit = GroundingHit {
+        paper_id: "af2_full".into(),
+        unit_id: "u_hdr".into(),
+        source: "body".into(),
+        text: "Journal Header — Preprint 2026".into(),
+        page_span: vec![1, 1],
+        ..GroundingHit::default()
+    };
+    let hit_res = idx.resolve_hit_grounding(&hdr_only_hit, "Journal Header");
+    assert!(
+        hit_res.as_ref().map_or(true, |r| r.anchor_id != "p1:b1"),
+        "page_header must be treated as noise during hit grounding, got {hit_res:?}"
+    );
+
+    // Real pdf_user SpaceBBox with page_width/page_height normalizes cleanly
+    let pdf_user_blk: GroundBlock = serde_json::from_value(json!({
+        "block_id": "pu1",
+        "page": 1,
+        "role": "body_paragraph",
+        "text": "Normalized from PDF user points.",
+        "bbox": { "x0": 61.2, "y0": 79.2, "x1": 306.0, "y1": 158.4, "space": "pdf_user" },
+        "page_width": 612.0,
+        "page_height": 792.0
+    }))
+    .unwrap();
+    let pu_idx = GroundingIndex::build(vec![pdf_user_blk], vec![]);
+    let pu_res = pu_idx
+        .ground(&GroundRequest::quote("Normalized from PDF user points"))
+        .unwrap();
+    assert_eq!(pu_res.status, GroundStatus::Exact);
+    assert_eq!(pu_res.block_bbox, Some([0.1, 0.1, 0.5, 0.2]));
+
+    let _ = fs::remove_dir_all(&dir);
 }
