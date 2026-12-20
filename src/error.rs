@@ -142,33 +142,57 @@ fn classify_process_failure(
     let combined = format!("{message}\n{stderr}").to_ascii_lowercase();
     let mut code = "provider_error";
     let mut retryable = false;
-    if combined.contains("invalid input") {
+    if combined.contains("invalid input") || combined.contains("not a readable pdf") {
         code = "invalid_input";
-    } else if combined.contains("rate limited") {
+    } else if combined.contains("rate limited") || combined.contains("http 429") {
         code = "rate_limited";
         retryable = true;
-    } else if combined.contains("timeout") || combined.contains("timed out") {
+    } else if combined.contains("manual action") || combined.contains("manual_required") {
+        code = "manual_required";
+    } else if combined.contains("blocked_by_host")
+        || (combined.contains("host ") && combined.contains(" blocked for "))
+    {
+        code = "blocked_by_host";
+        retryable = true;
+    } else if combined.contains("timeout")
+        || combined.contains("timed out")
+        || combined.contains("http 408")
+        || combined.contains("http 504")
+    {
         code = "timeout";
         retryable = true;
-    } else if combined.contains("auth error") {
+    } else if combined.contains("auth error")
+        || combined.contains("http 401")
+        || combined.contains("http 403")
+        || combined.contains("requires a token")
+        || combined.contains("api key is missing")
+    {
         code = "auth_missing";
-    } else if combined.contains("config error") {
+    } else if combined.contains("config error") || combined.contains("invalid config") {
         code = "config_error";
-    } else if combined.contains("network error") || combined.contains("http error") {
+    } else if combined.contains("permission denied") {
+        code = "permission_denied";
+    } else if combined.contains("network error")
+        || combined.contains("http error")
+        || combined.contains("connection refused")
+        || combined.contains("http 500")
+        || combined.contains("http 502")
+        || combined.contains("http 503")
+        || combined.contains("http 529")
+    {
         code = "network_error";
         retryable = true;
-    } else if combined.contains("verification failed") || combined.contains("verify_rejected") {
+    } else if combined.contains("verification failed")
+        || combined.contains("verify_rejected")
+        || combined.contains("consistency check failed")
+        || combined.contains("inconsistent bundle")
+    {
         code = "verification_failed";
     } else if combined.contains("not entitled") || combined.contains("not_entitled") {
         code = "not_entitled";
-    } else if combined.contains("manual action") || combined.contains("manual_required") {
-        code = "manual_required";
     } else if combined.contains("no module named") || combined.contains("modulenotfounderror") {
         code = "not_installed";
-    } else if combined.contains("no suitable font")
-        || combined.contains("pdf file not found")
-        || combined.contains("not a readable pdf")
-    {
+    } else if combined.contains("no suitable font") || combined.contains("pdf file not found") {
         code = "not_found";
     }
 
@@ -215,3 +239,56 @@ impl std::fmt::Display for PaperForgeError {
 }
 
 impl std::error::Error for PaperForgeError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_process_failure_maps_tool_errors() {
+        let cases = [
+            ("HTTP 429 Too Many Requests", "rate_limited", true),
+            ("Rate limited by upstream", "rate_limited", true),
+            ("HTTP 408 Request Timeout", "timeout", true),
+            ("HTTP 504 Gateway Timeout", "timeout", true),
+            ("operation timed out", "timeout", true),
+            ("HTTP 401 Unauthorized", "auth_missing", false),
+            ("HTTP 403 Forbidden", "auth_missing", false),
+            ("provider requires a token", "auth_missing", false),
+            ("API key is missing", "auth_missing", false),
+            ("auth error: expired", "auth_missing", false),
+            ("config error: bad model", "config_error", false),
+            ("invalid config in TOML", "config_error", false),
+            (
+                "Permission denied writing output",
+                "permission_denied",
+                false,
+            ),
+            ("network error during upload", "network_error", true),
+            ("HTTP error while fetching", "network_error", true),
+            ("Connection refused by localhost", "network_error", true),
+            ("HTTP 500 Internal Server Error", "network_error", true),
+            ("HTTP 502 Bad Gateway", "network_error", true),
+            ("HTTP 503 Service Unavailable", "network_error", true),
+            ("HTTP 529 Overloaded", "network_error", true),
+            ("verification failed for hash", "verification_failed", false),
+            ("verify_rejected: bad pdf", "verification_failed", false),
+            ("consistency check failed", "verification_failed", false),
+            ("inconsistent bundle detected", "verification_failed", false),
+            ("invalid input: bad flag", "invalid_input", false),
+            ("not a readable PDF", "invalid_input", false),
+            ("no suitable font installed", "not_found", false),
+            ("PDF file not found: x.pdf", "not_found", false),
+            ("No module named 'foo'", "not_installed", false),
+            ("ModuleNotFoundError: bar", "not_installed", false),
+            ("NOT ENTITLED", "not_entitled", false),
+            ("manual action needed", "manual_required", false),
+        ];
+        for (message, expected_code, expected_retryable) in cases {
+            let (status, info) = classify_process_failure(message, "", Some(1), "test");
+            assert_eq!(status, STATUS_FAILED, "for {message}");
+            assert_eq!(info.code, expected_code, "for {message}");
+            assert_eq!(info.retryable, expected_retryable, "for {message}");
+        }
+    }
+}

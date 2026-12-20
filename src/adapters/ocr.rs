@@ -2,19 +2,22 @@
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use super::{probe_tool, process_failure, Adapter};
+use super::{
+    probe_help_text, probe_tool, process_failure, write_secret_temp_json_with_fallback, Adapter,
+};
 use crate::artifacts::{artifact_for_dir, artifact_for_existing};
 use crate::context::RunContext;
 use crate::error::SdkError;
 use crate::models::{
     Artifact, ErrorInfo, RunResult, ToolCapability, ToolRequest, EVENT_STATE_DONE,
-    EVENT_STATE_PROGRESS, EVENT_STATE_STARTED, STATUS_FAILED, STATUS_SUCCEEDED,
+    EVENT_STATE_FAILED, EVENT_STATE_PROGRESS, EVENT_STATE_STARTED, STATUS_FAILED, STATUS_SUCCEEDED,
 };
 use crate::options::{input_path, opt_bool, opt_object, opt_string, reject_unknown};
-use crate::process::{run_process, ProcessOutput, ToolCommand};
+use crate::process::{run_capture, run_process, ProcessOutput, ToolCommand};
 
-const OCR_OPERATIONS: &[&str] = &["ocr.parse", "ocr.derive"];
+const OCR_OPERATIONS: &[&str] = &["ocr.parse", "ocr.derive", "ocr.providers", "ocr.doctor"];
 const OCR_PARSE_OPTIONS: &[&str] = &[
     "provider",
     "provider_config",
@@ -37,11 +40,25 @@ const OCR_DERIVE_OPTIONS: &[&str] = &[
 
 pub(crate) struct OcrAdapter {
     command: ToolCommand,
+    parse_flags: OnceLock<(bool, bool)>,
 }
 
 impl OcrAdapter {
     pub(crate) fn new(command: ToolCommand) -> Self {
-        Self { command }
+        Self {
+            command,
+            parse_flags: OnceLock::new(),
+        }
+    }
+
+    fn parse_flags(&self) -> (bool, bool) {
+        *self.parse_flags.get_or_init(|| {
+            let help = probe_help_text(&self.command, "parse");
+            (
+                help.contains("--cancel-stdin"),
+                help.contains("--provider-config-file"),
+            )
+        })
     }
 
     fn run_parse(
@@ -107,6 +124,7 @@ impl OcrAdapter {
         );
         ctx.emit("ocr", EVENT_STATE_STARTED, started);
 
+        let (supports_cancel_stdin, supports_provider_config_file) = self.parse_flags();
         let mut command = self.command.command();
         command
             .arg("parse")
@@ -117,16 +135,33 @@ impl OcrAdapter {
             .arg(&provider)
             .arg("--json")
             .arg("--progress");
+        if supports_cancel_stdin {
+            command.arg("--cancel-stdin");
+        }
         if let Some(doc_id) = doc_id.as_deref() {
             command.arg("--doc-id").arg(doc_id);
         }
         if let Some(pdf_path) = pdf_path.as_deref() {
             command.arg("--pdf").arg(pdf_path);
         }
+        let mut _provider_config_guard = None;
         if let Some(provider_config) = opt_object(&request.options, "provider_config")? {
-            command
-                .arg("--provider-config")
-                .arg(Value::Object(provider_config.clone()).to_string());
+            if !provider_config.is_empty() {
+                if supports_provider_config_file {
+                    let (path, guard) = write_secret_temp_json_with_fallback(
+                        "ocr-provider-config",
+                        &ctx.job_id,
+                        provider_config,
+                        Some(&bundle_dir),
+                    )?;
+                    command.arg("--provider-config-file").arg(&path);
+                    _provider_config_guard = Some(guard);
+                } else {
+                    command
+                        .arg("--provider-config")
+                        .arg(Value::Object(provider_config.clone()).to_string());
+                }
+            }
         }
         push_engine_args(&mut command, &request.options)?;
 
@@ -151,10 +186,17 @@ impl OcrAdapter {
                 }
                 summary_lines.push(line.to_string());
             };
-            run_process(&mut command, cancel, timeout, false, &[], &mut on_line)?
+            run_process(
+                &mut command,
+                cancel,
+                timeout,
+                supports_cancel_stdin,
+                &[],
+                &mut on_line,
+            )?
         };
 
-        handle_process_status("ocr.parse", output, &summary_lines, false)?;
+        handle_process_status("ocr.parse", output, &summary_lines)?;
         let summary = parse_summary("ocr.parse", &summary_lines, "")?;
         finish_ocr_summary(ctx, summary, &bundle_dir, "ocr")
     }
@@ -226,9 +268,126 @@ impl OcrAdapter {
             run_process(&mut command, cancel, timeout, false, &[], &mut on_line)?
         };
 
-        handle_process_status("ocr.derive", output, &summary_lines, false)?;
+        handle_process_status("ocr.derive", output, &summary_lines)?;
         let summary = parse_summary("ocr.derive", &summary_lines, "")?;
         finish_ocr_summary(ctx, summary, &bundle_dir, "derive")
+    }
+
+    fn run_providers(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, &[], "ocr.providers")?;
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("ocr.providers".to_string()),
+        );
+        ctx.emit("providers", EVENT_STATE_STARTED, started);
+        let mut command = self.command.command();
+        command.arg("providers").arg("--json");
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        if output.cancelled || output.returncode == Some(130) {
+            return Err(SdkError::Cancelled("ocr.providers cancelled".to_string()));
+        }
+        if output.timed_out {
+            return Err(SdkError::Timeout("ocr.providers timed out".to_string()));
+        }
+        if output.returncode != Some(0) {
+            return Err(process_failure("ocr.providers", output));
+        }
+        let report: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
+            SdkError::internal(format!("ocr.providers returned invalid JSON: {error}"))
+        })?;
+        let report_obj = report
+            .as_object()
+            .ok_or_else(|| SdkError::internal("ocr.providers response must be a JSON object"))?
+            .clone();
+        let mut done = Map::new();
+        if let Some(providers) = report_obj.get("providers") {
+            if !providers.is_array() {
+                return Err(SdkError::internal(
+                    "ocr.providers field `providers` must be a JSON array",
+                ));
+            }
+            done.insert("providers".to_string(), providers.clone());
+        }
+        ctx.emit("providers", EVENT_STATE_DONE, done);
+        Ok(ctx.finish_ok(Vec::new(), Map::new(), Vec::new(), report_obj))
+    }
+
+    fn run_doctor(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, &[], "ocr.doctor")?;
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("ocr.doctor".to_string()),
+        );
+        ctx.emit("doctor", EVENT_STATE_STARTED, started);
+        let mut command = self.command.command();
+        command.arg("doctor").arg("--json");
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        if output.cancelled || output.returncode == Some(130) {
+            return Err(SdkError::Cancelled("ocr.doctor cancelled".to_string()));
+        }
+        if output.timed_out {
+            return Err(SdkError::Timeout("ocr.doctor timed out".to_string()));
+        }
+        let parsed: Option<Value> = serde_json::from_str(stdout.trim()).ok();
+        let Some(report) = parsed else {
+            if output.returncode != Some(0) {
+                return Err(process_failure("ocr.doctor", output));
+            }
+            return Err(SdkError::internal("ocr.doctor returned invalid JSON"));
+        };
+        let report_obj = report
+            .as_object()
+            .ok_or_else(|| SdkError::internal("ocr.doctor response must be a JSON object"))?
+            .clone();
+        let ok = report_obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|status| status == "ok")
+            .unwrap_or(output.returncode == Some(0));
+        let mut done = Map::new();
+        done.insert("ok".to_string(), Value::Bool(ok));
+        if let Some(version) = report_obj.get("version") {
+            done.insert("version".to_string(), version.clone());
+        }
+        ctx.emit(
+            "doctor",
+            if ok {
+                EVENT_STATE_DONE
+            } else {
+                EVENT_STATE_FAILED
+            },
+            done,
+        );
+        if ok {
+            Ok(ctx.finish_ok(Vec::new(), Map::new(), Vec::new(), report_obj))
+        } else {
+            let error = ErrorInfo::new(
+                "config_error",
+                "paperforge-ocr doctor reported a degraded runtime",
+            )
+            .with_stage("doctor")
+            .with_details(report_obj.clone());
+            Ok(ctx.finish(
+                STATUS_FAILED,
+                Vec::new(),
+                Map::new(),
+                Vec::new(),
+                Some(error),
+                report_obj,
+            ))
+        }
     }
 }
 
@@ -241,8 +400,10 @@ impl Adapter for OcrAdapter {
         match request.operation.as_str() {
             "ocr.parse" => self.run_parse(request, ctx),
             "ocr.derive" => self.run_derive(request, ctx),
+            "ocr.providers" => self.run_providers(request, ctx),
+            "ocr.doctor" => self.run_doctor(request, ctx),
             other => Err(SdkError::invalid(format!(
-                "unsupported operation `{other}` for ocr (expected ocr.parse or ocr.derive)"
+                "unsupported operation `{other}` for ocr (expected ocr.parse, ocr.derive, ocr.providers or ocr.doctor)"
             ))),
         }
     }
@@ -300,9 +461,8 @@ fn handle_process_status(
     operation: &str,
     output: ProcessOutput,
     summary_lines: &[String],
-    allow_consistency_failure: bool,
 ) -> Result<(), SdkError> {
-    if output.cancelled {
+    if output.cancelled || output.returncode == Some(130) {
         return Err(SdkError::Cancelled(format!("{operation} cancelled")));
     }
     if output.timed_out {
@@ -312,14 +472,9 @@ fn handle_process_status(
         return Ok(());
     }
     // paperforge-ocr exits 2 when derivation completed but consistency failed.
-    if allow_consistency_failure
-        && output.returncode == Some(2)
-        && serde_json::from_str::<Value>(summary_lines.join("\n").trim()).is_ok()
-    {
-        return Ok(());
-    }
     if output.returncode == Some(2)
-        && serde_json::from_str::<Value>(summary_lines.join("\n").trim()).is_ok()
+        && serde_json::from_str::<Value>(summary_lines.join("\n").trim())
+            .is_ok_and(|value| value.is_object())
     {
         return Ok(());
     }
@@ -430,16 +585,19 @@ fn finish_ocr_summary(
     let (status, error) = if consistency_passed {
         (STATUS_SUCCEEDED.to_string(), None)
     } else {
-        (
-            STATUS_FAILED.to_string(),
-            Some(
-                ErrorInfo::new(
-                    "verification_failed",
-                    "OCR consistency check failed; inspect consistency_errors in metadata",
-                )
-                .with_stage("ocr"),
-            ),
+        let mut details = Map::new();
+        if let Some(consistency_errors) = summary_obj.get("consistency_errors") {
+            details.insert("consistency_errors".to_string(), consistency_errors.clone());
+        }
+        let mut error = ErrorInfo::new(
+            "verification_failed",
+            "OCR consistency check failed; inspect consistency_errors in metadata",
         )
+        .with_stage("ocr");
+        if !details.is_empty() {
+            error = error.with_details(details);
+        }
+        (STATUS_FAILED.to_string(), Some(error))
     };
 
     let mut done_payload = Map::new();

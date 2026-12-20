@@ -37,18 +37,57 @@ def main() -> int:
         print(f"paperforge-{tool} 0.1.0-fake")
         return 0
 
-    if tool == "ocr":
-        return ocr(args)
-    if tool == "trans":
-        return trans(args)
+    if tool in {"ocr", "ocr-legacy", "ocr-bad-providers"}:
+        return ocr(tool, args)
+    if tool in {"trans", "trans-legacy", "trans-degraded"}:
+        return trans(tool, args)
     if tool == "fetch":
         return fetch(args)
     print(f"unknown fake tool: {tool}", file=sys.stderr)
     return 2
 
 
-def ocr(args: list[str]) -> int:
+def ocr(tool: str, args: list[str]) -> int:
     command = args[0] if args else ""
+    if command == "parse" and "--help" in args:
+        if tool == "ocr-legacy":
+            print("usage: paperforge-ocr parse SOURCE [--provider-config JSON]")
+        else:
+            print(
+                "usage: paperforge-ocr parse SOURCE [--cancel-stdin] [--provider-config-file PATH]"
+            )
+        return 0
+    if command == "providers":
+        if tool == "ocr-bad-providers":
+            print(json.dumps({"providers": "not-an-array"}), flush=True)
+            return 0
+        payload = {
+            "providers": [
+                {
+                    "name": "paddleocr",
+                    "state": "auth_required",
+                    "ready": False,
+                    "reason": "PaddleOCR API token is required to parse PDFs remotely",
+                },
+                {
+                    "name": "mineru-api",
+                    "state": "ready",
+                    "ready": True,
+                    "reason": "provider is ready",
+                },
+            ]
+        }
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+        return 0
+    if command == "doctor":
+        payload = {
+            "version": "0.1.0-fake",
+            "status": "ok",
+            "providers": ["paddleocr", "mineru-api"],
+            "provider_status": [],
+        }
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+        return 0
     if command not in {"parse", "rebuild"}:
         print(f"unknown ocr command: {command}", file=sys.stderr)
         return 2
@@ -56,12 +95,36 @@ def ocr(args: list[str]) -> int:
         source = Path(args[1])
         bundle_dir = Path(arg_value(args, "--bundle") or (source.parent / f"{source.stem}.ocr_bundle"))
         pdf_path = arg_value(args, "--pdf")
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = arg_value(args, "--provider-config-file")
+        cfg_payload = None
+        if cfg_file is not None:
+            cfg_payload = json.loads(Path(cfg_file).read_text(encoding="utf-8"))
+        (bundle_dir / "ocr_invocation.json").write_text(
+            json.dumps(
+                {
+                    "argv": args,
+                    "provider_config_file": cfg_file,
+                    "provider_config_payload": cfg_payload,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
         if has_flag(args, "--progress"):
             emit({"event": "ocr_progress", "provider": "fake", "state": "submitted"})
+        if source.name == "wait_cancel.pdf" and has_flag(args, "--cancel-stdin"):
+            line = sys.stdin.readline().strip()
+            if line == "cancel":
+                emit({"event": "ocr_cancelled", "reason": "cancel-stdin"})
+                return 130
+        if has_flag(args, "--progress"):
             emit({"event": "ocr_progress", "provider": "fake", "state": "done"})
+        inconsistent = source.name == "inconsistent.json"
     else:
         bundle_dir = Path(args[1])
         pdf_path = arg_value(args, "--pdf")
+        inconsistent = False
     bundle_dir.mkdir(parents=True, exist_ok=True)
     (bundle_dir / "raw").mkdir(parents=True, exist_ok=True)
     (bundle_dir / "derived").mkdir(parents=True, exist_ok=True)
@@ -81,12 +144,12 @@ def ocr(args: list[str]) -> int:
         "bundle_dir": str(bundle_dir),
         "result_hash": "abc123",
         "raw_hash": "raw123",
-        "overall_health": "healthy",
+        "overall_health": "degraded" if inconsistent else "healthy",
         "figure_status": "ok",
         "table_status": "ok",
         "degradations": [],
-        "consistency_passed": True,
-        "consistency_errors": [],
+        "consistency_passed": not inconsistent,
+        "consistency_errors": ["block order mismatch on page 1"] if inconsistent else [],
         "page_count": 1,
         "block_count": 2,
         "figure_count": 0,
@@ -94,10 +157,43 @@ def ocr(args: list[str]) -> int:
         "pdf": pdf_path,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return 0
+    return 2 if inconsistent else 0
 
 
-def trans(args: list[str]) -> int:
+def trans(tool: str, args: list[str]) -> int:
+    if args and args[0] == "translate" and "--help" in args:
+        if tool == "trans-legacy":
+            print("usage: paperforge-trans translate PDF [--ocr-config JSON]")
+        else:
+            print("usage: paperforge-trans translate PDF [--ocr-config-file PATH]")
+        return 0
+    if args and args[0] == "doctor":
+        if tool == "trans-degraded":
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "version": "0.1.0-fake",
+                        "issues": ["missing api key"],
+                    }
+                ),
+                flush=True,
+            )
+            return 1
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "version": "0.1.0-fake",
+                    "config": arg_value(args, "--config"),
+                    "base_url": arg_value(args, "--base-url"),
+                    "model": arg_value(args, "--model"),
+                    "output": arg_value(args, "--output"),
+                }
+            ),
+            flush=True,
+        )
+        return 0
     if not args or args[0] != "translate":
         print("unknown trans command", file=sys.stderr)
         return 2
@@ -108,6 +204,21 @@ def trans(args: list[str]) -> int:
     output_dir = Path(arg_value(args, "--output", ".") or ".")
     output_dir.mkdir(parents=True, exist_ok=True)
     bundle_dir = arg_value(args, "--bundle") or str(output_dir / "ocr_bundle")
+    cfg_file = arg_value(args, "--ocr-config-file")
+    cfg_payload = None
+    if cfg_file is not None:
+        cfg_payload = json.loads(Path(cfg_file).read_text(encoding="utf-8"))
+    (output_dir / "trans_invocation.json").write_text(
+        json.dumps(
+            {
+                "argv": args,
+                "ocr_config_file": cfg_file,
+                "ocr_config_payload": cfg_payload,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     (output_dir / "env_api_key.txt").write_text(
         os.environ.get("PAPERFORGE_TRANS_API_KEY", ""), encoding="utf-8"
     )

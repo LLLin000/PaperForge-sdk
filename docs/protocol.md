@@ -1,7 +1,7 @@
 # PaperForge SDK Protocol 0.1.0
 
-This document is the language-neutral contract implemented by `paperforge-sdk` 0.1.0.
-The SDK version (`0.1.0`) and the protocol version (`0.1.0`) are separate from each
+This document is the language-neutral contract implemented by `paperforge-sdk` 0.1.2.
+The SDK version (`0.1.2`) and the protocol version (`0.1.0`) are separate from each
 tool's version (`ocr`, `trans`, `fetch`).
 
 ## 1. Design goals
@@ -146,7 +146,7 @@ Standard codes:
   "protocol_version": "0.1.0",
   "tool": "ocr",
   "tool_version": "0.1.5",
-  "operations": ["ocr.parse", "ocr.derive"],
+  "operations": ["ocr.parse", "ocr.derive", "ocr.providers", "ocr.doctor"],
   "available": true,
   "supports_progress": true,
   "supports_cancel": true,
@@ -162,7 +162,17 @@ discovery.
 
 #### `ocr.parse`
 
-Invokes `paperforge-ocr parse <source> --bundle <dir> --json --progress`.
+Invokes `paperforge-ocr parse <source> --bundle <dir> --json --progress [--cancel-stdin]`.
+
+The SDK lazily probes `paperforge-ocr parse --help` on the first `ocr.parse` call
+(keeping `capabilities()` fast with `--version` only):
+- When `--provider-config-file` is advertised and `provider_config` is non-empty, the
+  SDK writes the JSON object to a temporary file (`0o600` on Unix, removed on exit) and
+  passes `--provider-config-file <path>` so secrets never appear in `argv`. Older CLIs
+  fall back to `--provider-config <json>`.
+- When `--cancel-stdin` is advertised, the SDK passes `--cancel-stdin` and sends
+  `cancel\n` on stdin for graceful cancellation (exit code `130` maps to `cancelled`).
+  Older CLIs are terminated directly.
 
 Input:
 - `input.path` (or `input.source`): PDF or prepared OCR payload (`ocr_payload.json`,
@@ -183,7 +193,9 @@ Options:
 - `export_markdown`: boolean
 
 Artifacts: `document_bundle`, `ocr_ir`, `ocr_raw`, `markdown`, `ocr_manifest`.
-Warnings come from `degradations`; consistency failure returns `verification_failed`.
+Warnings come from `degradations`; consistency failure (including exit code `2` with a
+JSON summary object) returns `status: "failed"` with `error.code: "verification_failed"`
+and `consistency_errors` in `error.details`, `warnings`, and `metadata`.
 
 #### `ocr.derive`
 
@@ -192,6 +204,29 @@ Invokes `paperforge-ocr rebuild <bundle> --json [--pdf ...]`.
 Input: `input.bundle` (or `input.path`), can be an existing bundle directory.
 Options: `pdf_path` plus the engine options above.
 Artifacts: same roles as `ocr.parse` (as files exist).
+
+#### `ocr.providers`
+
+Invokes `paperforge-ocr providers --json`.
+
+Input: none. Options: none.
+Metadata: `providers` array (validated to be a JSON array when present); each item reports the OCR library's canonical
+capabilities and readiness using one shared schema:
+`name`, `aliases`, `provider_name`, `provider_version`, `execution_mode`,
+`coordinate_space`, `supports_tables`, `supports_formulas`,
+`supports_reading_order`, `max_batch_pages`, `state` (`ready`, `auth_required`,
+or `dependency_missing`), `ready`, `reason`, `credential_env` (environment
+variable names only, never values), and `help_url`.
+
+#### `ocr.doctor`
+
+Invokes `paperforge-ocr doctor --json`.
+
+Input: none. Options: none. Metadata is the doctor report, including
+`version`, `status` (`ok` or `degraded`), `dependencies`, `models`,
+`providers` (canonical names), and `provider_status` (the same status objects
+as `ocr.providers`). A degraded report returns `status: "failed"` with
+`error.code: "config_error"` and the report in `metadata`.
 
 ### 3.3 PaperForge-trans
 
@@ -206,8 +241,15 @@ Options:
 - `provider`: `openai` | `ollama` | `mock` (passed to CLI)
 - `base_url`, `model`, `config_path`
 - `api_key` (injected into child environment `PAPERFORGE_TRANS_API_KEY`, never placed in argv or persisted by SDK)
-- `ocr_provider`, `ocr_provider_config` (JSON object)
-- `ocr_token` (requires `ocr_provider`; injected into child env, never persisted by SDK)
+- `ocr_provider`, `ocr_provider_config` (JSON object): opaque pass-through to
+  PaperForge-ocr. The SDK lazily probes `paperforge-trans translate --help` on the
+  first `trans.translate` call; when `--ocr-config-file` is advertised and
+  `ocr_provider_config` is non-empty, the JSON object is written to a temporary file
+  (`0o600` on Unix, removed on exit) and passed via `--ocr-config-file <path>` so
+  secrets never appear in `argv`. Older CLIs fall back to `--ocr-config <json>`.
+  OCR providers, credentials, readiness, and status belong to PaperForge-ocr
+  (`ocr.providers` / `ocr.doctor`), not to trans; configure OCR credentials in the
+  environment expected by the OCR library.
 - `source_lang`, `target_lang`
 - `bundle_dir` (reuse OCR bundle)
 - `glossary`: path string or JSON object (object is written to a temporary file and removed)
@@ -223,6 +265,18 @@ while not in `layout_only`, status is `partial`.
 
 Progress is mapped to stages:
 `ocr`, `layout`, `translate`, `typeset`, `compose`, `preview`, `artifacts`.
+
+#### `trans.doctor`
+
+Invokes `paperforge-trans doctor --json [--config ...] [--base-url ...] [--model ...] [--output ...]`.
+
+Input: none.
+Output: optional `output_dir` (used as `--output` when option `output` is omitted).
+Options: `config_path`, `base_url`, `model`, `output`.
+Metadata is the doctor report. Returns `status: "succeeded"` when `ok == true`, or
+`status: "failed"` with `error.code: "config_error"` and the report in `metadata` and
+`error.details` when `ok == false` (including non-zero exit `1` when stdout is valid
+JSON).
 
 ### 3.4 PaperForge-fetch
 
@@ -333,6 +387,10 @@ Events are JSON objects (one per line in `event_file`):
 - `RunOptions.cancel`: `Arc<AtomicBool>`. When set:
   - `paperforge-trans` receives `cancel\n` via stdin (`--cancel-stdin`) and gets a 3 s
     grace period before termination.
+  - `paperforge-ocr parse` receives `cancel\n` via stdin (`--cancel-stdin`) when the
+    installed CLI advertises `--cancel-stdin`, with the same 3 s grace period; older
+    CLIs are terminated directly.
+  - Exit code `130` maps to `cancelled` across `ocr` and `trans` operations.
   - Other tools are terminated directly.
 - `RunOptions.timeout`: overall process timeout; maps to `error.code = "timeout"`,
   `retryable = true`.
@@ -348,10 +406,26 @@ The SDK never stores credentials and does not impose a global config file:
   CLI supports a flag.
 - Executable overrides: `PAPERFORGE_OCR_BIN`, `PAPERFORGE_TRANS_BIN`,
   `PAPERFORGE_FETCH_BIN`, or `ClientConfig`.
-- Secrets passed as options are only forwarded to the child process; they are not written
-  to event files or result metadata by the SDK.
+- Secrets passed as options (`api_key`, `provider_config`, `ocr_provider_config`) are
+  only forwarded to the child process (via env var `PAPERFORGE_TRANS_API_KEY` or
+  temporary `0o600` JSON files deleted on exit when supported by the CLI); they are not
+  written to event files, `argv` (on supporting CLIs), or result metadata by the SDK.
 
-## 7. Versioning and compatibility
+## 7. Versioning, compatibility, and migration
+
+### Migration from `0.1.1` to `0.1.2`
+
+- **Breaking change**: the `ocr_token` option has been removed from `trans.translate`.
+  OCR credentials and readiness belong strictly to `paperforge-ocr`
+  (`ocr.providers` / `ocr.doctor`). Configure OCR tokens via the environment variables
+  expected by `paperforge-ocr` or via `ocr_provider_config` (which is now passed via
+  `--ocr-config-file` when supported by the CLI so secrets stay out of `argv`).
+- **New operation**: `trans.doctor` has been added to `trans` capabilities.
+- **Hardening**: `ocr.parse` now probes for `--cancel-stdin` and
+  `--provider-config-file`, and `trans.translate` probes for `--ocr-config-file`.
+  `ocr.parse` exit code `2` with a JSON summary maps to `status: "failed"`,
+  `error.code: "verification_failed"`, with `consistency_errors` populated in
+  `error.details`, `warnings`, and `metadata`.
 
 - Protocol `0.x`: additive fields are allowed; removing/renaming fields or changing
   meanings requires a new minor version and a migration note.

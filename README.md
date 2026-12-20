@@ -2,12 +2,12 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/protocol-0.1.0-blue.svg)](docs/protocol.md)
-[![SDK](https://img.shields.io/badge/sdk-0.1.1-green.svg)](Cargo.toml)
+[![SDK](https://img.shields.io/badge/sdk-0.1.2-green.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产物、错误与能力发现协议。
 
-- SDK 版本：`0.1.1`
+- SDK 版本：`0.1.2`
 - 协议版本：`0.1.0`
 - 工具版本独立：`ocr` / `trans` / `fetch` 各自上报自己的版本
 - 不依赖 OCR、PDF、翻译、网络库；只依赖 `serde` / `serde_json` / `sha2` / `hex` / `thiserror`
@@ -20,7 +20,7 @@ PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产�
 
 ```toml
 [dependencies]
-paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.1" }
+paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.2" }
 ```
 
 本地开发：
@@ -153,7 +153,9 @@ let result = PaperForgeClient::new().run(
 );
 ```
 
-事件顺序号单调递增；`event_file` 写 JSONL。翻译工具通过 `--cancel-stdin` 优雅取消，其余工具在超时/取消时终止子进程。
+事件顺序号单调递增；`event_file` 写 JSONL。`paperforge-trans` 和支持 `--cancel-stdin` 的 `paperforge-ocr parse` 通过 `--cancel-stdin` 优雅取消（退码 `130`），其余工具在超时/取消时终止子进程。
+
+从 `0.1.1` 升级至 `0.1.2`：`trans.translate` 已移除 `ocr_token` 选项；请通过 `paperforge-ocr` 自身环境变量或 `ocr_provider_config`（支持 `--ocr-config-file` 的 CLI 会经由临时 `0o600` 文件传递，不出现在 argv）配置 OCR 凭证。详见 [docs/protocol.md](docs/protocol.md)。
 
 ## 协议文档与 Schema
 

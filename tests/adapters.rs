@@ -91,9 +91,18 @@ fn capabilities_report_independent_tool_versions() {
     assert!(capabilities["ocr"]
         .operations
         .contains(&"ocr.parse".to_string()));
+    assert!(capabilities["ocr"]
+        .operations
+        .contains(&"ocr.providers".to_string()));
+    assert!(capabilities["ocr"]
+        .operations
+        .contains(&"ocr.doctor".to_string()));
     assert!(capabilities["trans"]
         .operations
         .contains(&"trans.translate".to_string()));
+    assert!(capabilities["trans"]
+        .operations
+        .contains(&"trans.doctor".to_string()));
     assert!(capabilities["fetch"]
         .operations
         .contains(&"fetch.fetch".to_string()));
@@ -141,6 +150,43 @@ fn ocr_parse_streams_events_writes_event_file_and_artifacts() {
     let file_events = read_events(&event_file).unwrap();
     assert_eq!(file_events.len(), events.len());
     assert_eq!(file_events.last().unwrap().stage, "run");
+}
+
+#[test]
+fn ocr_doctor_reports_runtime_status() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping OCR doctor test");
+        return;
+    };
+    let request = ToolRequest::new("ocr.doctor");
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_SUCCEEDED);
+    assert_eq!(result.tool, "ocr");
+    assert_eq!(result.metadata["status"], "ok");
+    assert_eq!(result.metadata["version"], "0.1.0-fake");
+}
+
+#[test]
+fn ocr_providers_reports_unified_provider_status() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping OCR providers test");
+        return;
+    };
+    let request = ToolRequest::new("ocr.providers");
+    let mut events: Vec<Event> = Vec::new();
+    let mut callback = |event: &Event| events.push(event.clone());
+    let result = client.run(&request, RunOptions::default().on_event(&mut callback));
+    drop(callback);
+    assert_eq!(result.status, STATUS_SUCCEEDED);
+    assert_eq!(result.tool, "ocr");
+    let providers = result.metadata["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0]["name"], "paddleocr");
+    assert_eq!(providers[0]["state"], "auth_required");
+    assert_eq!(providers[1]["state"], "ready");
+    assert!(events
+        .iter()
+        .any(|event| event.stage == "providers" && event.state == "done"));
 }
 
 #[test]
@@ -359,4 +405,279 @@ fn cancellation_marks_result_cancelled() {
     handle.join().unwrap();
     assert_eq!(result.status, STATUS_CANCELLED);
     assert_eq!(result.error.as_ref().unwrap().code, "cancelled");
+}
+
+#[test]
+fn trans_doctor_reports_ok_and_degraded_status() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping trans doctor test");
+        return;
+    };
+    let temp = TempDir::new("trans-doctor");
+    let out_dir = temp.0.join("out");
+    let request = ToolRequest::new("trans.doctor")
+        .option("config_path", "cfg.toml")
+        .option("base_url", "https://api.example.invalid/v1")
+        .option("model", "gpt-test")
+        .option("output", out_dir.to_string_lossy().into_owned());
+    let ok = client.run(&request, RunOptions::default());
+    assert_eq!(ok.status, STATUS_SUCCEEDED, "{:?}", ok.error);
+    assert_eq!(ok.tool, "trans");
+    assert_eq!(ok.metadata["ok"], true);
+    assert_eq!(ok.metadata["config"], "cfg.toml");
+    assert_eq!(ok.metadata["base_url"], "https://api.example.invalid/v1");
+    assert_eq!(ok.metadata["model"], "gpt-test");
+    assert_eq!(
+        ok.metadata["output"].as_str(),
+        Some(out_dir.to_string_lossy().as_ref())
+    );
+
+    let degraded_client = PaperForgeClient::with_config(
+        ClientConfig::new().with_trans_command(fake_command("trans-degraded").unwrap()),
+    );
+    let degraded = degraded_client.run(&ToolRequest::new("trans.doctor"), RunOptions::default());
+    assert_eq!(degraded.status, STATUS_FAILED);
+    let err = degraded.error.as_ref().unwrap();
+    assert_eq!(err.code, "config_error");
+    assert_eq!(degraded.metadata["ok"], false);
+    assert_eq!(degraded.metadata["issues"][0], "missing api key");
+}
+
+#[test]
+fn ocr_parse_uses_provider_config_file_and_cleans_up_temp_file() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping ocr provider-config-file test");
+        return;
+    };
+    let temp = TempDir::new("ocr-cfg-file");
+    let source = temp.0.join("payload.json");
+    write_dummy(&source, b"{}");
+    let bundle_dir = temp.0.join("bundle");
+    let secret = "super-secret-ocr-token-123";
+    let request = ToolRequest::ocr_parse(&source, &bundle_dir)
+        .option("provider", "preparsed")
+        .option("provider_config", serde_json::json!({ "token": secret }));
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_SUCCEEDED, "{:?}", result.error);
+
+    let inv: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bundle_dir.join("ocr_invocation.json")).unwrap())
+            .unwrap();
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(argv.contains(&"--cancel-stdin"), "argv: {argv:?}");
+    assert!(argv.contains(&"--provider-config-file"), "argv: {argv:?}");
+    assert!(!argv.contains(&"--provider-config"), "argv: {argv:?}");
+    assert!(
+        argv.iter().all(|arg| !arg.contains(secret)),
+        "secret leaked into argv: {argv:?}"
+    );
+    assert_eq!(inv["provider_config_payload"]["token"], secret);
+    let cfg_path = PathBuf::from(inv["provider_config_file"].as_str().unwrap());
+    assert!(
+        !cfg_path.exists(),
+        "temp provider config file was not removed: {}",
+        cfg_path.display()
+    );
+}
+
+#[test]
+fn ocr_parse_falls_back_on_legacy_cli() {
+    let Some(cmd) = fake_command("ocr-legacy") else {
+        eprintln!("python not available; skipping legacy ocr test");
+        return;
+    };
+    let client = PaperForgeClient::with_config(ClientConfig::new().with_ocr_command(cmd));
+    let temp = TempDir::new("ocr-legacy");
+    let source = temp.0.join("payload.json");
+    write_dummy(&source, b"{}");
+    let bundle_dir = temp.0.join("bundle");
+    let request = ToolRequest::ocr_parse(&source, &bundle_dir)
+        .option("provider", "preparsed")
+        .option(
+            "provider_config",
+            serde_json::json!({ "token": "legacy-tok" }),
+        );
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_SUCCEEDED, "{:?}", result.error);
+
+    let inv: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bundle_dir.join("ocr_invocation.json")).unwrap())
+            .unwrap();
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!argv.contains(&"--cancel-stdin"), "argv: {argv:?}");
+    assert!(argv.contains(&"--provider-config"), "argv: {argv:?}");
+    assert!(!argv.contains(&"--provider-config-file"), "argv: {argv:?}");
+}
+
+#[test]
+fn ocr_parse_graceful_cancel_via_cancel_stdin_exit_130() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping ocr cancel-stdin test");
+        return;
+    };
+    let temp = TempDir::new("ocr-cancel-stdin");
+    let source = temp.0.join("wait_cancel.pdf");
+    write_dummy(&source, b"%PDF-1.4 fake");
+    let bundle_dir = temp.0.join("bundle");
+    let request = ToolRequest::ocr_parse(&source, &bundle_dir).option("provider", "preparsed");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mut events: Vec<Event> = Vec::new();
+    let mut callback = |event: &Event| {
+        if event.payload.get("legacy_event").and_then(|v| v.as_str()) == Some("ocr_progress")
+            && event.payload.get("state").and_then(|v| v.as_str()) == Some("submitted")
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        events.push(event.clone());
+    };
+    let result = client.run(
+        &request,
+        RunOptions::default()
+            .on_event(&mut callback)
+            .cancel(cancel)
+            .timeout(Duration::from_secs(10)),
+    );
+    drop(callback);
+    assert_eq!(result.status, STATUS_CANCELLED, "{:?}", result.error);
+    assert_eq!(result.error.as_ref().unwrap().code, "cancelled");
+    assert!(
+        events.iter().any(
+            |event| event.payload.get("legacy_event").and_then(|v| v.as_str())
+                == Some("ocr_cancelled")
+        ),
+        "expected graceful ocr_cancelled event before exit 130; got {events:?}"
+    );
+}
+
+#[test]
+fn ocr_parse_consistency_failure_exit_2_maps_to_verification_failed() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping ocr consistency failure test");
+        return;
+    };
+    let temp = TempDir::new("ocr-inconsistent");
+    let source = temp.0.join("inconsistent.json");
+    write_dummy(&source, b"{}");
+    let bundle_dir = temp.0.join("bundle");
+    let request = ToolRequest::ocr_parse(&source, &bundle_dir).option("provider", "preparsed");
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_FAILED);
+    let err = result.error.as_ref().unwrap();
+    assert_eq!(err.code, "verification_failed");
+    assert_eq!(
+        err.details["consistency_errors"],
+        serde_json::json!(["block order mismatch on page 1"])
+    );
+    assert_eq!(result.metadata["consistency_passed"], false);
+    assert_eq!(
+        result.metadata["consistency_errors"],
+        serde_json::json!(["block order mismatch on page 1"])
+    );
+    assert!(result
+        .warnings
+        .contains(&"block order mismatch on page 1".to_string()));
+}
+
+#[test]
+fn ocr_providers_rejects_non_array_providers() {
+    let Some(cmd) = fake_command("ocr-bad-providers") else {
+        eprintln!("python not available; skipping ocr bad providers test");
+        return;
+    };
+    let client = PaperForgeClient::with_config(ClientConfig::new().with_ocr_command(cmd));
+    let result = client.run(&ToolRequest::new("ocr.providers"), RunOptions::default());
+    assert_eq!(result.status, STATUS_FAILED);
+    let err = result.error.as_ref().unwrap();
+    assert_eq!(err.code, "internal");
+    assert!(err.message.contains("array"), "unexpected error: {err:?}");
+}
+
+#[test]
+fn trans_translate_uses_ocr_config_file_and_cleans_up_temp_file() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping trans ocr-config-file test");
+        return;
+    };
+    let temp = TempDir::new("trans-ocr-cfg-file");
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let output_dir = temp.0.join("out");
+    let secret = "super-secret-trans-ocr-token-456";
+    let request = ToolRequest::trans_translate(&pdf, &output_dir)
+        .option("provider", "mock")
+        .option(
+            "ocr_provider_config",
+            serde_json::json!({ "token": secret }),
+        );
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_SUCCEEDED, "{:?}", result.error);
+
+    let inv: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("trans_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(argv.contains(&"--ocr-config-file"), "argv: {argv:?}");
+    assert!(!argv.contains(&"--ocr-config"), "argv: {argv:?}");
+    assert!(
+        argv.iter().all(|arg| !arg.contains(secret)),
+        "secret leaked into argv: {argv:?}"
+    );
+    assert_eq!(inv["ocr_config_payload"]["token"], secret);
+    let cfg_path = PathBuf::from(inv["ocr_config_file"].as_str().unwrap());
+    assert!(
+        !cfg_path.exists(),
+        "temp ocr config file was not removed: {}",
+        cfg_path.display()
+    );
+}
+
+#[test]
+fn trans_translate_falls_back_on_legacy_cli() {
+    let Some(cmd) = fake_command("trans-legacy") else {
+        eprintln!("python not available; skipping trans legacy test");
+        return;
+    };
+    let client = PaperForgeClient::with_config(ClientConfig::new().with_trans_command(cmd));
+    let temp = TempDir::new("trans-legacy");
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let output_dir = temp.0.join("out");
+    let request = ToolRequest::trans_translate(&pdf, &output_dir)
+        .option("provider", "mock")
+        .option(
+            "ocr_provider_config",
+            serde_json::json!({ "token": "legacy-tok" }),
+        );
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_SUCCEEDED, "{:?}", result.error);
+
+    let inv: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("trans_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(argv.contains(&"--ocr-config"), "argv: {argv:?}");
+    assert!(!argv.contains(&"--ocr-config-file"), "argv: {argv:?}");
 }

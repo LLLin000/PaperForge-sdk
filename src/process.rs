@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 use crate::error::SdkError;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const STDERR_TAIL_LINES: usize = 200;
+const MAX_STDERR_LINE_BYTES: usize = 8192;
+const POST_EXIT_DRAIN_QUIET: Duration = Duration::from_millis(500);
+const POST_KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// A tool executable plus optional leading arguments (useful for `python -m` or test doubles).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +75,25 @@ pub struct ProcessOutput {
 enum StreamItem {
     Stdout(String),
     Stderr(String),
-    Eof,
+    Eof { is_stdout: bool },
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn push_stderr_line(stderr_tail: &mut VecDeque<String>, line: String) {
+    if stderr_tail.len() == STDERR_TAIL_LINES {
+        stderr_tail.pop_front();
+    }
+    stderr_tail.push_back(truncate_utf8_bytes(&line, MAX_STDERR_LINE_BYTES));
 }
 
 fn read_stream<R: Read>(reader: R, is_stdout: bool, tx: mpsc::Sender<StreamItem>) {
@@ -98,7 +120,7 @@ fn read_stream<R: Read>(reader: R, is_stdout: bool, tx: mpsc::Sender<StreamItem>
             Err(_) => break,
         }
     }
-    let _ = tx.send(StreamItem::Eof);
+    let _ = tx.send(StreamItem::Eof { is_stdout });
 }
 
 fn configure_command(command: &mut Command, cancel_stdin: bool) {
@@ -163,7 +185,7 @@ pub(crate) fn run_process(
         if let Some(stdout) = stdout {
             read_stream(stdout, true, tx_stdout);
         } else {
-            let _ = tx_stdout.send(StreamItem::Eof);
+            let _ = tx_stdout.send(StreamItem::Eof { is_stdout: true });
         }
     });
     let tx_stderr = tx;
@@ -171,7 +193,7 @@ pub(crate) fn run_process(
         if let Some(stderr) = stderr {
             read_stream(stderr, false, tx_stderr);
         } else {
-            let _ = tx_stderr.send(StreamItem::Eof);
+            let _ = tx_stderr.send(StreamItem::Eof { is_stdout: false });
         }
     });
 
@@ -180,8 +202,10 @@ pub(crate) fn run_process(
     let mut cancelled = false;
     let mut timed_out = false;
     let mut cancel_deadline: Option<Instant> = None;
-    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(200);
-    let mut eof_count = 0usize;
+    let mut post_exit_deadline: Option<Instant> = None;
+    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL_LINES);
+    let mut stdout_eof = false;
+    let mut stderr_eof = false;
 
     loop {
         if !cancelled
@@ -210,37 +234,71 @@ pub(crate) fn run_process(
                 cancel_deadline = None;
             }
         }
-        if eof_count >= 2 {
+        if stdout_eof && stderr_eof {
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(StreamItem::Stdout(line)) => on_line(&line),
-            Ok(StreamItem::Stderr(line)) => {
-                if stderr_tail.len() == 200 {
-                    stderr_tail.pop_front();
-                }
-                stderr_tail.push_back(line);
+        if let Some(deadline) = post_exit_deadline {
+            if Instant::now() >= deadline {
+                break;
             }
-            Ok(StreamItem::Eof) => eof_count += 1,
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(StreamItem::Stdout(line)) => {
+                on_line(&line);
+                if post_exit_deadline.is_some() {
+                    post_exit_deadline = Some(Instant::now() + POST_EXIT_DRAIN_QUIET);
+                }
+            }
+            Ok(StreamItem::Stderr(line)) => {
+                push_stderr_line(&mut stderr_tail, line);
+                if post_exit_deadline.is_some() {
+                    post_exit_deadline = Some(Instant::now() + POST_EXIT_DRAIN_QUIET);
+                }
+            }
+            Ok(StreamItem::Eof { is_stdout }) => {
+                if is_stdout {
+                    stdout_eof = true;
+                } else {
+                    stderr_eof = true;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
-                if let Ok(Some(_)) = child.try_wait() {
-                    // Wait for reader threads to deliver EOF; the loop will break after both.
+                if post_exit_deadline.is_none() {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        // Drain queued stdout/stderr lines until both EOFs arrive or the
+                        // pipes stay quiet for POST_EXIT_DRAIN_QUIET (guards against
+                        // grandchildren keeping pipes open after the child exits).
+                        post_exit_deadline = Some(Instant::now() + POST_EXIT_DRAIN_QUIET);
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    if cancelled || timed_out {
+    drop(stdin);
+    drop(rx);
+
+    let mut reap_deadline = if cancelled || timed_out {
         let _ = child.kill();
-    }
+        Some(Instant::now() + POST_KILL_WAIT)
+    } else {
+        None
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if started.elapsed() >= effective_timeout {
+                if !cancelled && !timed_out && started.elapsed() >= effective_timeout {
                     timed_out = true;
                     let _ = child.kill();
+                    reap_deadline = Some(Instant::now() + POST_KILL_WAIT);
+                }
+                if let Some(deadline) = reap_deadline {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        break None;
+                    }
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -248,8 +306,12 @@ pub(crate) fn run_process(
         }
     };
 
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
+    if stdout_eof {
+        let _ = stdout_thread.join();
+    }
+    if stderr_eof {
+        let _ = stderr_thread.join();
+    }
 
     Ok(ProcessOutput {
         returncode: status.and_then(|status| status.code()),
@@ -270,4 +332,107 @@ pub(crate) fn run_capture(
     let mut on_line = |line: &str| lines.push(line.to_string());
     let output = run_process(command, cancel, timeout, false, envs, &mut on_line)?;
     Ok((output, lines.join("\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bytes_preserves_char_boundaries() {
+        let short = "hello";
+        assert_eq!(truncate_utf8_bytes(short, MAX_STDERR_LINE_BYTES), short);
+
+        // Each '中' is 3 bytes in UTF-8. 2731 * 3 = 8193 bytes (> 8192).
+        let multibyte = "中".repeat(2731);
+        assert_eq!(multibyte.len(), 8193);
+        let truncated = truncate_utf8_bytes(&multibyte, MAX_STDERR_LINE_BYTES);
+        assert!(truncated.len() <= MAX_STDERR_LINE_BYTES);
+        assert_eq!(truncated.len(), 8190);
+        assert!(truncated.is_char_boundary(truncated.len()));
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn stderr_ring_buffer_caps_lines_and_line_bytes() {
+        let mut tail = VecDeque::new();
+        for idx in 0..(STDERR_TAIL_LINES + 5) {
+            let line = format!("{idx:03}:{}", "é".repeat(5000));
+            push_stderr_line(&mut tail, line);
+        }
+        assert_eq!(tail.len(), STDERR_TAIL_LINES);
+        assert!(tail.front().unwrap().starts_with("005:"));
+        assert!(tail.back().unwrap().starts_with("204:"));
+        for line in &tail {
+            assert!(line.len() <= MAX_STDERR_LINE_BYTES);
+        }
+    }
+
+    fn python_bin() -> Option<String> {
+        for candidate in ["python", "python3", "py"] {
+            if let Ok(output) = Command::new(candidate).arg("--version").output() {
+                if output.status.success() {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn fast_exit_never_loses_final_stdout_line() {
+        let Some(python) = python_bin() else {
+            eprintln!("python not available; skipping fast-exit drain test");
+            return;
+        };
+        for _ in 0..5 {
+            let mut cmd = Command::new(&python);
+            cmd.arg("-c").arg(
+                "import sys; [sys.stdout.write(f'line-{i}\\n') for i in range(50)]; sys.stdout.write('FINAL_LINE\\n'); sys.stdout.flush()",
+            );
+            let mut lines = Vec::new();
+            let output = run_process(
+                &mut cmd,
+                None,
+                Some(Duration::from_secs(10)),
+                false,
+                &[],
+                &mut |line| lines.push(line.to_string()),
+            )
+            .unwrap();
+            assert_eq!(output.returncode, Some(0));
+            assert_eq!(lines.len(), 51);
+            assert_eq!(lines.last().map(String::as_str), Some("FINAL_LINE"));
+        }
+    }
+
+    #[test]
+    fn grandchild_holding_pipes_does_not_hang() {
+        let Some(python) = python_bin() else {
+            eprintln!("python not available; skipping grandchild pipe test");
+            return;
+        };
+        let mut cmd = Command::new(&python);
+        cmd.arg("-c").arg(
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], close_fds=False); print('parent-done', flush=True)",
+        );
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let output = run_process(
+            &mut cmd,
+            None,
+            Some(Duration::from_secs(8)),
+            false,
+            &[],
+            &mut |line| lines.push(line.to_string()),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(output.returncode, Some(0));
+        assert!(lines.contains(&"parent-done".to_string()));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "run_process hung on grandchild pipe for {elapsed:?}"
+        );
+    }
 }

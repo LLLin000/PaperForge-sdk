@@ -3,19 +3,25 @@
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use super::{probe_tool, process_failure, value_string_list, Adapter};
+use super::{
+    probe_help_text, probe_tool, process_failure, value_string_list,
+    write_secret_temp_json_with_fallback, Adapter,
+};
 use crate::artifacts::{artifact_for_dir, artifact_for_existing};
 use crate::context::RunContext;
 use crate::error::SdkError;
 use crate::models::{
-    Artifact, RunResult, ToolCapability, ToolRequest, EVENT_STATE_DONE, EVENT_STATE_PROGRESS,
-    EVENT_STATE_STARTED, STATUS_PARTIAL, STATUS_SUCCEEDED,
+    Artifact, ErrorInfo, RunResult, ToolCapability, ToolRequest, EVENT_STATE_DONE,
+    EVENT_STATE_FAILED, EVENT_STATE_PROGRESS, EVENT_STATE_STARTED, STATUS_FAILED, STATUS_PARTIAL,
+    STATUS_SUCCEEDED,
 };
 use crate::options::{input_path, opt_bool, opt_object, opt_page_list, opt_string, reject_unknown};
-use crate::process::{run_process, ToolCommand};
+use crate::process::{run_capture, run_process, ToolCommand};
 
-const TRANS_OPERATIONS: &[&str] = &["trans.translate"];
+const TRANS_OPERATIONS: &[&str] = &["trans.translate", "trans.doctor"];
+const TRANS_DOCTOR_OPTIONS: &[&str] = &["config_path", "base_url", "model", "output"];
 const TRANS_OPTIONS: &[&str] = &[
     "provider",
     "base_url",
@@ -24,7 +30,6 @@ const TRANS_OPTIONS: &[&str] = &[
     "config_path",
     "ocr_provider",
     "ocr_provider_config",
-    "ocr_token",
     "source_lang",
     "target_lang",
     "bundle_dir",
@@ -38,11 +43,21 @@ const TRANS_OPTIONS: &[&str] = &[
 
 pub(crate) struct TransAdapter {
     command: ToolCommand,
+    ocr_config_file_supported: OnceLock<bool>,
 }
 
 impl TransAdapter {
     pub(crate) fn new(command: ToolCommand) -> Self {
-        Self { command }
+        Self {
+            command,
+            ocr_config_file_supported: OnceLock::new(),
+        }
+    }
+
+    fn supports_ocr_config_file(&self) -> bool {
+        *self.ocr_config_file_supported.get_or_init(|| {
+            probe_help_text(&self.command, "translate").contains("--ocr-config-file")
+        })
     }
 
     fn run_translate(
@@ -68,7 +83,6 @@ impl TransAdapter {
         let source_lang = opt_string(&request.options, "source_lang")?;
         let target_lang = opt_string(&request.options, "target_lang")?;
         let ocr_provider = opt_string(&request.options, "ocr_provider")?;
-        let ocr_token = opt_string(&request.options, "ocr_token")?;
         let api_key = opt_string(&request.options, "api_key")?;
         let ocr_config = opt_object(&request.options, "ocr_provider_config")?;
         let bundle_dir = opt_string(&request.options, "bundle_dir")?.map(PathBuf::from);
@@ -92,26 +106,6 @@ impl TransAdapter {
                 envs.push(("PAPERFORGE_TRANS_API_KEY".to_string(), key.to_string()));
             }
         }
-        if let Some(token) = ocr_token.as_deref() {
-            let provider = ocr_provider
-                .as_deref()
-                .ok_or_else(|| SdkError::invalid("option `ocr_token` requires `ocr_provider`"))?;
-            match provider {
-                "paddleocr" => {
-                    envs.push(("PADDLEOCR_ACCESS_TOKEN".to_string(), token.to_string()));
-                    envs.push(("PADDLEOCR_API_TOKEN".to_string(), token.to_string()));
-                }
-                "mineru-api" => {
-                    envs.push(("MINERU_API_KEY".to_string(), token.to_string()));
-                }
-                other => {
-                    return Err(SdkError::invalid(format!(
-                        "option `ocr_token` is not used by ocr_provider `{other}`"
-                    )));
-                }
-            }
-        }
-
         let glossary_path = match request.options.get("glossary") {
             None | Some(Value::Null) => None,
             Some(Value::String(path)) => {
@@ -125,9 +119,12 @@ impl TransAdapter {
                 Some((path, None))
             }
             Some(Value::Object(object)) => {
-                let path = temp_glossary_path(&ctx.job_id);
-                fs::write(&path, serde_json::to_string(object)?)?;
-                let guard = TempFileGuard(path.clone());
+                let (path, guard) = write_secret_temp_json_with_fallback(
+                    "glossary",
+                    &ctx.job_id,
+                    object,
+                    Some(&output_dir),
+                )?;
                 Some((path, Some(guard)))
             }
             Some(_) => {
@@ -181,10 +178,24 @@ impl TransAdapter {
         if let Some(provider) = ocr_provider.as_deref() {
             command.arg("--ocr-provider").arg(provider);
         }
+        let mut _ocr_config_guard = None;
         if let Some(config) = ocr_config {
-            command
-                .arg("--ocr-config")
-                .arg(Value::Object(config.clone()).to_string());
+            if !config.is_empty() {
+                if self.supports_ocr_config_file() {
+                    let (path, guard) = write_secret_temp_json_with_fallback(
+                        "trans-ocr-config",
+                        &ctx.job_id,
+                        config,
+                        Some(&output_dir),
+                    )?;
+                    command.arg("--ocr-config-file").arg(&path);
+                    _ocr_config_guard = Some(guard);
+                } else {
+                    command
+                        .arg("--ocr-config")
+                        .arg(Value::Object(config.clone()).to_string());
+                }
+            }
         }
         if let Some(lang) = source_lang.as_deref() {
             command.arg("--from").arg(lang);
@@ -394,6 +405,93 @@ impl TransAdapter {
 
         Ok(ctx.finish(&status, artifacts, metrics, warnings, None, metadata))
     }
+
+    fn run_doctor(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, TRANS_DOCTOR_OPTIONS, "trans.doctor")?;
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("trans.doctor".to_string()),
+        );
+        ctx.emit("doctor", EVENT_STATE_STARTED, started);
+
+        let mut command = self.command.command();
+        command.arg("doctor").arg("--json");
+        if let Some(config) = opt_string(&request.options, "config_path")? {
+            command.arg("--config").arg(config);
+        }
+        if let Some(base_url) = opt_string(&request.options, "base_url")? {
+            command.arg("--base-url").arg(base_url);
+        }
+        if let Some(model) = opt_string(&request.options, "model")? {
+            command.arg("--model").arg(model);
+        }
+        if let Some(output) = opt_string(&request.options, "output")? {
+            command.arg("--output").arg(output);
+        } else if let Some(output_dir) = request.output_dir.as_deref() {
+            command.arg("--output").arg(output_dir);
+        }
+
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        if output.cancelled || output.returncode == Some(130) {
+            return Err(SdkError::Cancelled("trans.doctor cancelled".to_string()));
+        }
+        if output.timed_out {
+            return Err(SdkError::Timeout("trans.doctor timed out".to_string()));
+        }
+        let parsed: Option<Value> = serde_json::from_str(stdout.trim()).ok();
+        let Some(report) = parsed else {
+            if output.returncode != Some(0) {
+                return Err(process_failure("trans.doctor", output));
+            }
+            return Err(SdkError::internal("trans.doctor returned invalid JSON"));
+        };
+        let report_obj = report
+            .as_object()
+            .ok_or_else(|| SdkError::internal("trans.doctor response must be a JSON object"))?
+            .clone();
+        let ok = report_obj
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(output.returncode == Some(0));
+        let mut done = Map::new();
+        done.insert("ok".to_string(), Value::Bool(ok));
+        if let Some(version) = report_obj.get("version") {
+            done.insert("version".to_string(), version.clone());
+        }
+        ctx.emit(
+            "doctor",
+            if ok {
+                EVENT_STATE_DONE
+            } else {
+                EVENT_STATE_FAILED
+            },
+            done,
+        );
+        if ok {
+            Ok(ctx.finish_ok(Vec::new(), Map::new(), Vec::new(), report_obj))
+        } else {
+            let error = ErrorInfo::new(
+                "config_error",
+                "paperforge-trans doctor reported a degraded runtime",
+            )
+            .with_stage("doctor")
+            .with_details(report_obj.clone());
+            Ok(ctx.finish(
+                STATUS_FAILED,
+                Vec::new(),
+                Map::new(),
+                Vec::new(),
+                Some(error),
+                report_obj,
+            ))
+        }
+    }
 }
 
 impl Adapter for TransAdapter {
@@ -404,8 +502,9 @@ impl Adapter for TransAdapter {
     fn run(&self, request: &ToolRequest, ctx: &mut RunContext<'_>) -> Result<RunResult, SdkError> {
         match request.operation.as_str() {
             "trans.translate" => self.run_translate(request, ctx),
+            "trans.doctor" => self.run_doctor(request, ctx),
             other => Err(SdkError::invalid(format!(
-                "unsupported operation `{other}` for trans (expected trans.translate)"
+                "unsupported operation `{other}` for trans (expected trans.translate or trans.doctor)"
             ))),
         }
     }
@@ -426,30 +525,5 @@ fn map_trans_event(event: &str) -> (&'static str, &'static str) {
         "artifacts_written" => ("artifacts", EVENT_STATE_DONE),
         "cancelled" => ("run", crate::models::EVENT_STATE_CANCELLED),
         _ => ("tool", EVENT_STATE_PROGRESS),
-    }
-}
-
-fn temp_glossary_path(job_id: &str) -> PathBuf {
-    let safe_id: String = job_id
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-        .collect();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "paperforge-sdk-glossary-{}-{}-{}.json",
-        std::process::id(),
-        if safe_id.is_empty() { "job" } else { &safe_id },
-        nanos
-    ))
-}
-
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
     }
 }
