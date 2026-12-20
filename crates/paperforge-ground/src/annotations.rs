@@ -48,6 +48,74 @@ pub const VALID_SHAPE_TYPES: &[&str] = &["rect", "ellipse", "arrow", "line"];
 
 pub const COMPACT_MIN_LINES: usize = 100;
 
+/// Default time-to-live (milliseconds) for ephemeral agent grounding pointers.
+pub const DEFAULT_POINTER_TTL_MS: u64 = 4_000;
+
+fn default_pointer_ttl_ms() -> u64 {
+    DEFAULT_POINTER_TTL_MS
+}
+
+/// Ephemeral, non-persisted highlight pointer for live MCP/agent grounding.
+///
+/// Inspired by `darkline`'s `show` pointer overlay: agents can direct the
+/// reader's eye to grounded passages without mutating `annotations.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShowPointer {
+    pub page: u32,
+    pub rects: Vec<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default = "default_pointer_ttl_ms")]
+    pub ttl_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl ShowPointer {
+    pub fn new(page: u32, rects: Vec<[f64; 4]>) -> Self {
+        Self {
+            page,
+            rects,
+            label: None,
+            ttl_ms: DEFAULT_POINTER_TTL_MS,
+            source: None,
+        }
+    }
+
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.ttl_ms = ttl_ms;
+        self
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// Validate `page >= 1` and non-empty `rects`, clamping coordinates to `[0.0, 1.0]`.
+    pub fn validate_and_normalize(&mut self) -> Result<(), AnnotationError> {
+        if self.page < 1 {
+            return Err(AnnotationError::InvalidPage(self.page));
+        }
+        if self.rects.is_empty() {
+            return Err(AnnotationError::EmptyRects);
+        }
+        self.rects = normalize_rects(&self.rects)?;
+        Ok(())
+    }
+
+    /// Validate and normalize in place, returning `self`.
+    pub fn validated(mut self) -> Result<Self, AnnotationError> {
+        self.validate_and_normalize()?;
+        Ok(self)
+    }
+}
+
 static ANN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Error returned when validating or persisting sidecar annotations.
@@ -62,6 +130,7 @@ pub enum AnnotationError {
     EmptyRects,
     InvalidStyle(String),
     MissingAnnotationId(String),
+    RevisionConflict { expected: u64, actual: u64 },
     Io(String),
     Json(String),
 }
@@ -78,6 +147,10 @@ impl fmt::Display for AnnotationError {
             Self::EmptyRects => write!(f, "rects must contain at least one [x0, y0, x1, y1] box"),
             Self::InvalidStyle(msg) => write!(f, "invalid style: {msg}"),
             Self::MissingAnnotationId(id) => write!(f, "annotation not found: {id}"),
+            Self::RevisionConflict { expected, actual } => write!(
+                f,
+                "annotation sidecar revision conflict: expected rev {expected}, actual rev {actual}"
+            ),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::Json(msg) => write!(f, "JSON error: {msg}"),
         }
@@ -819,6 +892,65 @@ pub fn append_events(path: &Path, events: &[AnnotationEvent]) -> Result<(), Anno
     Ok(())
 }
 
+/// Compute the monotonic sidecar revision from raw JSONL bytes.
+///
+/// Counts non-empty lines (both valid and corrupt) so every appended event
+/// advances the revision by exactly `1` without requiring any header line in
+/// existing `annotations.jsonl` files.
+pub fn sidecar_revision_bytes(bytes: &[u8]) -> u64 {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !strip_cr_whitespace(line).is_empty())
+        .count() as u64
+}
+
+/// Return the current monotonic revision of `path` (`0` if the file does not exist).
+pub fn sidecar_revision(path: &Path) -> Result<u64, AnnotationError> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let bytes = fs::read(path)?;
+    Ok(sidecar_revision_bytes(&bytes))
+}
+
+/// Append events with an optional optimistic concurrency check on the sidecar revision.
+///
+/// When `expected_rev` is `Some(rev)` and does not match the current on-disk revision,
+/// returns [`AnnotationError::RevisionConflict`] without modifying the file.
+/// On success, returns the new revision after appending.
+pub fn append_events_checked(
+    path: &Path,
+    events: &[AnnotationEvent],
+    expected_rev: Option<u64>,
+) -> Result<u64, AnnotationError> {
+    let actual_rev = sidecar_revision(path)?;
+    if let Some(expected) = expected_rev {
+        if expected != actual_rev {
+            return Err(AnnotationError::RevisionConflict {
+                expected,
+                actual: actual_rev,
+            });
+        }
+    }
+    if events.is_empty() {
+        return Ok(actual_rev);
+    }
+    append_events(path, events)?;
+    Ok(actual_rev + events.len() as u64)
+}
+
+/// Append a single annotation event with an optional optimistic `expected_rev` guard.
+///
+/// Preserves [`append_events`] unchanged for existing callers while allowing MCP/agent
+/// writers to detect concurrent mutations cleanly.
+pub fn append_annotation_checked(
+    path: &Path,
+    event: &AnnotationEvent,
+    expected_rev: Option<u64>,
+) -> Result<u64, AnnotationError> {
+    append_events_checked(path, std::slice::from_ref(event), expected_rev)
+}
+
 /// Atomically compact a tombstoned `annotations.jsonl` when line count >= `COMPACT_MIN_LINES`
 /// and exceeds `2 * active.len()`. Skips compaction if corrupt lines exist so evidence is never
 /// silently discarded.
@@ -1111,6 +1243,108 @@ mod tests {
         let sidecar = load_protocol_sidecar(&path, "KEY1", Some("sha1".into())).unwrap();
         assert_eq!(sidecar.anchors.len(), 1);
         assert_eq!(sidecar.anchors[0].anchor_id, "ann_000000000001");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_pointer_validates_and_roundtrips_json() {
+        let ptr = ShowPointer::new(3, vec![[1.2, 0.4, 0.1, 0.2]])
+            .with_label("Figure 2A evidence")
+            .with_ttl_ms(2500)
+            .with_source("mcp:ground_quote")
+            .validated()
+            .unwrap();
+        assert_eq!(ptr.page, 3);
+        assert_eq!(ptr.rects, vec![[0.1, 0.2, 1.0, 0.4]]);
+        assert_eq!(ptr.ttl_ms, 2500);
+
+        let json = serde_json::to_string(&ptr).unwrap();
+        let parsed: ShowPointer = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, ptr);
+
+        // Minimal JSON omits optional fields and applies default ttl_ms.
+        let minimal: ShowPointer =
+            serde_json::from_str(r#"{"page":1,"rects":[[0.1,0.2,0.3,0.4]]}"#).unwrap();
+        assert_eq!(minimal.ttl_ms, DEFAULT_POINTER_TTL_MS);
+        assert_eq!(minimal.label, None);
+        assert_eq!(minimal.source, None);
+
+        // Validation catches page 0 and empty rects.
+        assert!(matches!(
+            ShowPointer::new(0, vec![[0.1, 0.2, 0.3, 0.4]]).validated(),
+            Err(AnnotationError::InvalidPage(0))
+        ));
+        assert!(matches!(
+            ShowPointer::new(1, vec![]).validated(),
+            Err(AnnotationError::EmptyRects)
+        ));
+    }
+
+    #[test]
+    fn append_annotation_checked_detects_revision_conflicts() {
+        let dir = std::env::temp_dir().join(format!("pf_ground_rev_test_{}", generate_ann_id()));
+        let path = dir.join("annotations.jsonl");
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_ev = |id: &str| AnnotationEvent::Add {
+            ann_id: id.into(),
+            record: Box::new(AnnotationRecord {
+                ann_id: id.into(),
+                paper_id: "REV1".into(),
+                page: 1,
+                kind: AnnotationKind::Highlight,
+                color: AnnotationColor::Yellow,
+                intent: AnnotationIntent::Evidence,
+                author: AnnotationAuthor::Agent,
+                lens: String::new(),
+                grounding_tier: "exact_sentence".into(),
+                exact_text: "Sample quote.".into(),
+                comment: String::new(),
+                tags: vec![],
+                rects: vec![[0.1, 0.2, 0.5, 0.24]],
+                style: AnnotationStyle::default(),
+                section_path: String::new(),
+                block_id: String::new(),
+                figure_id: String::new(),
+                crop_asset_rel: String::new(),
+                embed_wikilink: String::new(),
+                pdf_sha256: String::new(),
+                created_at: "2026-01-01T00:00:00+00:00".into(),
+                updated_at: "2026-01-01T00:00:00+00:00".into(),
+                batch_id: None,
+                provenance_status: None,
+            }),
+        };
+
+        assert_eq!(sidecar_revision(&path).unwrap(), 0);
+
+        // First write expecting rev 0 succeeds and advances to rev 1.
+        let rev1 = append_annotation_checked(&path, &make_ev("ann_rev_1"), Some(0)).unwrap();
+        assert_eq!(rev1, 1);
+        assert_eq!(sidecar_revision(&path).unwrap(), 1);
+
+        // Concurrent writer appends directly using legacy append_events -> rev is now 2.
+        append_events(&path, &[make_ev("ann_rev_2")]).unwrap();
+        assert_eq!(sidecar_revision(&path).unwrap(), 2);
+
+        // Stale expected_rev=1 must fail with RevisionConflict without writing.
+        let err = append_annotation_checked(&path, &make_ev("ann_rev_3"), Some(1)).unwrap_err();
+        assert_eq!(
+            err,
+            AnnotationError::RevisionConflict {
+                expected: 1,
+                actual: 2
+            }
+        );
+        assert_eq!(sidecar_revision(&path).unwrap(), 2);
+
+        // Unchecked write (None) still succeeds and returns updated rev 3.
+        let rev3 = append_annotation_checked(&path, &make_ev("ann_rev_3"), None).unwrap();
+        assert_eq!(rev3, 3);
+
+        let active = load_active_annotations(&path).unwrap();
+        assert_eq!(active.len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

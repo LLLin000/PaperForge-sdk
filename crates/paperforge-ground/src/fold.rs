@@ -86,6 +86,10 @@ pub fn fold_char(ch: char, out: &mut String) {
         '\u{00ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' => {}
         // Greek micro / mu sign
         'μ' | 'µ' | 'Μ' => out.push('u'),
+        // Greek final sigma normalization (matches darkline search.rs)
+        'ς' => out.push('σ'),
+        // Composed Hangul syllables preserved verbatim (never decomposed)
+        '\u{ac00}'..='\u{d7a3}' => out.push(ch),
         // Typographic ligatures
         'ﬀ' => out.push_str("ff"),
         'ﬁ' => out.push_str("fi"),
@@ -167,6 +171,8 @@ pub fn normalize_char_for_tokens(ch: char, out: &mut String) {
     match ch {
         '\u{00ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' => {}
         'μ' | 'µ' | 'Μ' => out.push('u'),
+        'ς' => out.push('σ'),
+        '\u{ac00}'..='\u{d7a3}' => out.push(ch),
         'ﬀ' => out.push_str("ff"),
         'ﬁ' => out.push_str("fi"),
         'ﬂ' => out.push_str("fl"),
@@ -250,13 +256,102 @@ fn fold_latin_accent(ch: char) -> Option<&'static str> {
     })
 }
 
-/// Normalize text for display/matching comparisons (unwraps `$math$`, normalizes
-/// ligatures/micro/dashes/smart-quotes/accents, lowercases, strips zero-width chars).
+/// Common prefixes that retain their hyphen across line breaks (e.g. `"self-\nreported"`).
+const COMPOUND_HYPHEN_PREFIXES: &[&str] = &[
+    "all", "age", "case", "co", "cost", "cross", "dose", "end", "ex", "first", "follow", "full",
+    "half", "high", "line", "long", "low", "meta", "non", "off", "open", "real", "second", "self",
+    "sex", "short", "third", "time", "well",
+];
+
+#[inline]
+fn is_line_break_hyphen(ch: char) -> bool {
+    matches!(ch, '-' | '\u{00ad}' | '‐' | '‑')
+}
+
+/// Join end-of-line hyphenations (e.g. `"hyper-\ntension"` -> `"hypertension"`).
+///
+/// Soft hyphens (`\u{00ad}`) across a line break are always stripped and joined.
+/// Hard hyphens are retained for known compound prefixes (`"self-\nreported"` ->
+/// `"self-reported"`), single-letter prefixes (`"T-\ncell"` -> `"T-cell"`), and
+/// when the continuation starts with an uppercase letter or digit (`"SARS-\nCoV"`,
+/// `"COVID-\n19"`).
+pub fn join_line_break_hyphens(text: &str) -> String {
+    if !text.contains('\n') && !text.contains('\r') {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_line_break_hyphen(ch) && i > 0 && chars[i - 1].is_alphanumeric() {
+            // Skip optional horizontal whitespace before line break.
+            let mut j = i + 1;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            // Must hit an explicit line break (\r\n, \n, or \r).
+            let lb_start = j;
+            if j < chars.len() && chars[j] == '\r' {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '\n' {
+                j += 1;
+            }
+            if j > lb_start {
+                // Skip optional indentation on continuation line.
+                while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j].is_alphanumeric() {
+                    let next = chars[j];
+                    let keep_hyphen = ch != '\u{00ad}' && {
+                        // Extract preceding contiguous word before the hyphen.
+                        let mut p = i;
+                        while p > 0 && chars[p - 1].is_alphanumeric() {
+                            p -= 1;
+                        }
+                        let prefix_len = i - p;
+                        let is_single_letter = prefix_len == 1 && chars[p].is_alphabetic();
+                        let next_is_upper_or_digit = next.is_uppercase() || next.is_ascii_digit();
+                        let is_known_compound = if (2..=8).contains(&prefix_len) {
+                            let prefix: String =
+                                chars[p..i].iter().flat_map(|c| c.to_lowercase()).collect();
+                            COMPOUND_HYPHEN_PREFIXES.contains(&prefix.as_str())
+                        } else {
+                            false
+                        };
+                        is_single_letter || next_is_upper_or_digit || is_known_compound
+                    };
+                    if keep_hyphen {
+                        out.push(ch);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+/// Normalize text for display/matching comparisons (joins line-break hyphens,
+/// unwraps `$math$`, normalizes ligatures/micro/final-sigma/dashes/smart-quotes/
+/// accents, preserves composed Hangul, lowercases, strips zero-width chars).
 pub fn normalize_text(text: &str) -> String {
-    let unwrapped = if text.contains('$') {
-        unwrap_latex_math(text)
+    let joined = if text.contains('\n') || text.contains('\r') {
+        join_line_break_hyphens(text)
     } else {
         text.to_owned()
+    };
+    let unwrapped = if joined.contains('$') {
+        unwrap_latex_math(&joined)
+    } else {
+        joined
     };
     let mut out = String::with_capacity(unwrapped.len());
     for ch in unwrapped.chars() {
@@ -355,6 +450,138 @@ pub fn fold_text_with_map(text: &str) -> (String, Vec<u32>) {
 #[inline]
 pub fn is_cjk_ideograph(ch: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+#[inline]
+pub fn is_hangul_syllable(ch: char) -> bool {
+    ('\u{ac00}'..='\u{d7a3}').contains(&ch)
+}
+
+/// Text selection granularity for consistent click/double-click/triple-click snapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SelectionGranularity {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Whitespace,
+    Punctuation,
+}
+
+#[inline]
+fn char_class(ch: char) -> CharClass {
+    if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else {
+        CharClass::Punctuation
+    }
+}
+
+#[inline]
+fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[inline]
+fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Snap a byte-offset selection range `[start, end)` in `text` to the requested
+/// [`SelectionGranularity`], returning valid UTF-8 char-boundary byte offsets `(lo, hi)`.
+pub fn snap_selection_span(
+    text: &str,
+    start: usize,
+    end: usize,
+    granularity: SelectionGranularity,
+) -> (usize, usize) {
+    let raw_lo = start.min(end).min(text.len());
+    let raw_hi = start.max(end).min(text.len());
+    let mut lo = floor_char_boundary(text, raw_lo);
+    let mut hi = ceil_char_boundary(text, raw_hi);
+
+    match granularity {
+        SelectionGranularity::Char => (lo, hi),
+        SelectionGranularity::Word => {
+            if text.is_empty() {
+                return (0, 0);
+            }
+            if lo == hi {
+                let Some(seed) = text[lo..].chars().next() else {
+                    return (lo, hi);
+                };
+                let cls = char_class(seed);
+                hi = lo + seed.len_utf8();
+                while lo > 0 {
+                    let prev = text[..lo].chars().next_back().unwrap();
+                    if char_class(prev) != cls {
+                        break;
+                    }
+                    lo -= prev.len_utf8();
+                }
+                while hi < text.len() {
+                    let next = text[hi..].chars().next().unwrap();
+                    if char_class(next) != cls {
+                        break;
+                    }
+                    hi += next.len_utf8();
+                }
+                (lo, hi)
+            } else {
+                let start_cls = text[lo..].chars().next().map(char_class);
+                if let Some(cls) = start_cls {
+                    while lo > 0 {
+                        let prev = text[..lo].chars().next_back().unwrap();
+                        if char_class(prev) != cls {
+                            break;
+                        }
+                        lo -= prev.len_utf8();
+                    }
+                }
+                let end_cls = text[..hi].chars().next_back().map(char_class);
+                if let Some(cls) = end_cls {
+                    while hi < text.len() {
+                        let next = text[hi..].chars().next().unwrap();
+                        if char_class(next) != cls {
+                            break;
+                        }
+                        hi += next.len_utf8();
+                    }
+                }
+                (lo, hi)
+            }
+        }
+        SelectionGranularity::Line => {
+            let bytes = text.as_bytes();
+            while lo > 0 && bytes[lo - 1] != b'\n' {
+                lo -= 1;
+            }
+            while hi < bytes.len() && bytes[hi] != b'\n' {
+                hi += 1;
+            }
+            // Exclude trailing '\r' in CRLF line endings when it lies at the snapped end.
+            if hi > lo && bytes[hi - 1] == b'\r' {
+                hi -= 1;
+            }
+            (lo, hi)
+        }
+    }
 }
 
 /// Extract unique word tokens (`[a-z0-9]{2,}`) and CJK bigrams (or single CJK char).
@@ -604,5 +831,104 @@ mod tests {
         assert_eq!(normalize_object_id("findings"), None);
         assert_eq!(normalize_object_id("totally invalid"), None);
         assert_eq!(normalize_object_id("Table S02a"), Some("table_s2a".into()));
+    }
+
+    #[test]
+    fn normalizes_greek_final_sigma_and_preserves_hangul() {
+        // Greek final sigma (ς) folds/normalizes identically to medial sigma (σ)
+        assert_eq!(fold_text("λόγος"), fold_text("λόγοσ"));
+        assert_eq!(normalize_text("λόγος ΣΥΝ"), "λόγοσ συν");
+        assert_eq!(fold_text("Σύστημα"), "σύστηuα"); // 'μ' intentionally folds to 'u' for μg/mL parity
+        assert_eq!(fold_text("νόσος"), "νόσοσ");
+
+        // Composed Hangul syllables stay composed (never decomposed to jamo)
+        let hangul = "폐결절 진단";
+        let folded = fold_text(hangul);
+        assert_eq!(folded, "폐결절진단");
+        assert!(folded.chars().all(is_hangul_syllable));
+        assert_eq!(folded.chars().count(), 5);
+        assert_eq!(normalize_text(hangul), hangul);
+    }
+
+    #[test]
+    fn joins_cross_line_hyphens_and_preserves_compounds() {
+        // Regular mid-word split joins cleanly
+        assert_eq!(join_line_break_hyphens("hyper-\ntension"), "hypertension");
+        assert_eq!(
+            join_line_break_hyphens("hyper-\r\n  tension"),
+            "hypertension"
+        );
+        // Soft hyphen always joins
+        assert_eq!(
+            join_line_break_hyphens("multi\u{00ad}\ncenter"),
+            "multicenter"
+        );
+        // Compound prefixes retain hyphen
+        assert_eq!(join_line_break_hyphens("self-\nreported"), "self-reported");
+        assert_eq!(join_line_break_hyphens("non-\ninvasive"), "non-invasive");
+        // Single-letter prefix and uppercase/digit continuations retain hyphen
+        assert_eq!(join_line_break_hyphens("T-\ncell"), "T-cell");
+        assert_eq!(join_line_break_hyphens("SARS-\nCoV-2"), "SARS-CoV-2");
+        assert_eq!(join_line_break_hyphens("COVID-\n19"), "COVID-19");
+
+        // normalize_text and tokenize inherit cross-line hyphen joining
+        assert_eq!(
+            normalize_text("hyper-\ntension study"),
+            "hypertension study"
+        );
+        assert_eq!(
+            normalize_text("self-\nreported outcome"),
+            "self-reported outcome"
+        );
+        let toks = tokenize("hyper-\ntension and self-\nreported");
+        assert!(toks.contains("hypertension"));
+        assert!(toks.contains("self"));
+        assert!(toks.contains("reported"));
+
+        // Fold always strips hyphens so both match seamlessly
+        assert_eq!(fold_text("self-\nreported"), "selfreported");
+        assert_eq!(fold_text("hyper-\ntension"), "hypertension");
+    }
+
+    #[test]
+    fn snaps_selection_by_char_word_and_line_granularity() {
+        let text = "First line: café 94.2%\nSecond line: 폐결절 λόγος";
+        // Char granularity clamps safely even on a mid-codepoint byte index
+        let cafe_pos = text.find('é').unwrap();
+        let (c_lo, c_hi) =
+            snap_selection_span(text, cafe_pos, cafe_pos + 1, SelectionGranularity::Char);
+        assert_eq!(&text[c_lo..c_hi], "é");
+
+        // Word granularity expands single cursor position and multi-word drag
+        let (w_lo, w_hi) = snap_selection_span(text, 2, 2, SelectionGranularity::Word);
+        assert_eq!(&text[w_lo..w_hi], "First");
+
+        let (ws_lo, ws_hi) = snap_selection_span(text, 2, 8, SelectionGranularity::Word);
+        assert_eq!(&text[ws_lo..ws_hi], "First line");
+
+        // Word snap handles accented, Hangul, and Greek final sigma words
+        let (ac_lo, ac_hi) =
+            snap_selection_span(text, cafe_pos, cafe_pos, SelectionGranularity::Word);
+        assert_eq!(&text[ac_lo..ac_hi], "café");
+
+        let kr_pos = text.find('결').unwrap();
+        let (kr_lo, kr_hi) = snap_selection_span(text, kr_pos, kr_pos, SelectionGranularity::Word);
+        assert_eq!(&text[kr_lo..kr_hi], "폐결절");
+
+        let gr_pos = text.find('ς').unwrap();
+        let (gr_lo, gr_hi) = snap_selection_span(text, gr_pos, gr_pos, SelectionGranularity::Word);
+        assert_eq!(&text[gr_lo..gr_hi], "λόγος");
+
+        // Line granularity snaps cleanly to line boundaries
+        let (l1_lo, l1_hi) = snap_selection_span(text, 5, 5, SelectionGranularity::Line);
+        assert_eq!(&text[l1_lo..l1_hi], "First line: café 94.2%");
+
+        let (l2_lo, l2_hi) = snap_selection_span(text, kr_pos, kr_pos, SelectionGranularity::Line);
+        assert_eq!(&text[l2_lo..l2_hi], "Second line: 폐결절 λόγος");
+
+        // CRLF line ending excludes trailing '\r'
+        let crlf = "alpha\r\nbeta";
+        let (cl_lo, cl_hi) = snap_selection_span(crlf, 1, 1, SelectionGranularity::Line);
+        assert_eq!(&crlf[cl_lo..cl_hi], "alpha");
     }
 }
