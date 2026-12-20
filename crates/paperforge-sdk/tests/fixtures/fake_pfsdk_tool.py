@@ -47,6 +47,8 @@ def main() -> int:
         return trans(tool, args)
     if tool in {"fetch", "fetch-legacy"}:
         return fetch(tool, args)
+    if tool in {"embed", "embed-legacy"}:
+        return embed(tool, args)
     print(f"unknown fake tool: {tool}", file=sys.stderr)
     return 2
 
@@ -672,6 +674,197 @@ def fetch(tool: str, args: list[str]) -> int:
         return 0
 
     print(f"unknown fetch command: {command}", file=sys.stderr)
+    return 2
+
+
+def embed(tool: str, args: list[str]) -> int:
+    command = args[0] if args else ""
+    if "--help" in args:
+        if tool == "embed-legacy":
+            print("paperforge-embed index <input.jsonl> --db <path> [--json] [--progress]")
+        else:
+            print(
+                "paperforge-embed index <input.jsonl> --db <path> "
+                "[--provider model2vec|hash|openai] [--json] [--progress] [--cancel-stdin]"
+            )
+        return 0
+
+    job_id = arg_value(args, "--job-id", "fake-job") or "fake-job"
+
+    def wrap_ok(artifacts: list[dict], metrics: dict, metadata: dict) -> dict:
+        return {
+            "protocol_version": "0.1.0",
+            "tool": "embed",
+            "tool_version": "0.1.0-fake",
+            "job_id": job_id,
+            "status": "succeeded",
+            "artifacts": artifacts,
+            "metrics": metrics,
+            "warnings": [],
+            "error": None,
+            "metadata": metadata,
+        }
+
+    if command == "doctor":
+        print(
+            json.dumps(
+                wrap_ok(
+                    [],
+                    {"duration_ms": 1},
+                    {
+                        "sqlite_version": "3.46.0",
+                        "fts5_available": True,
+                        "model_dir": arg_value(args, "--model-dir"),
+                        "cwd": os.getcwd(),
+                        "env": test_env_snapshot(),
+                    },
+                )
+            ),
+            flush=True,
+        )
+        return 0
+
+    if command == "models":
+        print(
+            json.dumps(
+                wrap_ok(
+                    [],
+                    {"duration_ms": 1, "model_count": 1},
+                    {
+                        "no_hash": has_flag(args, "--no-hash"),
+                        "model_dir": arg_value(args, "--model-dir"),
+                        "models": [{"model_id": "potion-multilingual-128M", "ready": True}],
+                    },
+                )
+            ),
+            flush=True,
+        )
+        return 0
+
+    if command == "index":
+        input_path = Path(args[1]) if len(args) > 1 else Path("missing.jsonl")
+        db_path = Path(arg_value(args, "--db", "embed.sqlite") or "embed.sqlite")
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if has_flag(args, "--progress"):
+            print(
+                json.dumps(
+                    {
+                        "event": "index_progress",
+                        "protocol_version": "0.1.0",
+                        "tool": "embed",
+                        "job_id": job_id,
+                        "seq": 1,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "stage": "index",
+                        "state": "progress",
+                        "payload": {"done": 1, "total": 2},
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        if input_path.name == "wait_cancel.jsonl" and has_flag(args, "--cancel-stdin"):
+            line = sys.stdin.readline().strip()
+            if line == "cancel":
+                return 130
+        if input_path.name == "fail_secret.jsonl":
+            print(
+                json.dumps(
+                    {
+                        "protocol_version": "0.1.0",
+                        "tool": "embed",
+                        "tool_version": "0.1.0-fake",
+                        "job_id": job_id,
+                        "status": "failed",
+                        "artifacts": [],
+                        "metrics": {"duration_ms": 2},
+                        "warnings": [],
+                        "error": {
+                            "code": "auth_missing",
+                            "message": "HTTP 401 Bearer secret_embed_token_9999",
+                            "stage": "index",
+                            "retryable": False,
+                        },
+                        "metadata": {},
+                    }
+                ),
+                flush=True,
+            )
+            return 1
+        db_path.write_bytes(b"SQLite format 3\x00fake-embed-db")
+        inv = {
+            "argv": args,
+            "api_key_env": os.environ.get("PAPERFORGE_EMBED_API_KEY", ""),
+            "cwd": os.getcwd(),
+            "env": test_env_snapshot(),
+        }
+        (db_path.parent / "embed_invocation.json").write_text(
+            json.dumps(inv, ensure_ascii=False), encoding="utf-8"
+        )
+        print(
+            json.dumps(
+                wrap_ok(
+                    [
+                        {
+                            "role": "embed_index_db",
+                            "path": str(db_path),
+                            "media_type": "application/x-sqlite3",
+                            "bytes": db_path.stat().st_size,
+                            "metadata": {
+                                "provider": arg_value(args, "--provider", "hash"),
+                                "model": arg_value(args, "--model", "hash-256"),
+                            },
+                        }
+                    ],
+                    {"duration_ms": 3, "docs_total": 1, "units_inserted": 2},
+                    {"argv": args, "has_api_key_env": bool(inv["api_key_env"])},
+                )
+            ),
+            flush=True,
+        )
+        return 0
+
+    if command == "search":
+        query = args[1] if len(args) > 1 else ""
+        print(
+            json.dumps(
+                wrap_ok(
+                    [],
+                    {"duration_ms": 1, "hit_count": 1, "mode_effective": arg_value(args, "--mode", "hybrid")},
+                    {
+                        "query": query,
+                        "mode": arg_value(args, "--mode", "hybrid"),
+                        "rewrite": has_flag(args, "--rewrite"),
+                        "rerank": has_flag(args, "--rerank"),
+                        "has_api_key_env": bool(os.environ.get("PAPERFORGE_EMBED_API_KEY")),
+                        "api_key_in_argv": any("secret" in a for a in args),
+                        "hits": [{"doc_id": "d1", "unit_id": "u1", "score": 0.91}],
+                    },
+                )
+            ),
+            flush=True,
+        )
+        return 0
+
+    if command == "relations":
+        doc_id = args[1] if len(args) > 1 else ""
+        print(
+            json.dumps(
+                wrap_ok(
+                    [],
+                    {"duration_ms": 1, "relation_count": 1},
+                    {
+                        "doc_id": doc_id,
+                        "limit": arg_value(args, "--limit"),
+                        "relations": [{"doc_id": "d2", "score": 0.87, "unit_count": 4}],
+                    },
+                )
+            ),
+            flush=True,
+        )
+        return 0
+
+    print(f"unknown embed command: {command}", file=sys.stderr)
     return 2
 
 

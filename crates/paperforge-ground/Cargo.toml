@@ -1,0 +1,15 @@
+[package]
+name = "paperforge-ground"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Evidence grounding and PDF/IR annotation anchor engine for PaperForge"
+license.workspace = true
+repository.workspace = true
+keywords = ["paperforge", "grounding", "citation", "pdf", "academic"]
+categories = ["text-processing", "science"]
+
+[dependencies]
+paperforge-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true

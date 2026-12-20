@@ -1,8 +1,8 @@
 # PaperForge SDK Protocol 0.1.0
 
-This document is the language-neutral contract implemented by `paperforge-sdk` 0.1.4.
-The SDK version (`0.1.4`) and the protocol version (`0.1.0`) are separate from each
-tool's version (`ocr`, `trans`, `fetch`).
+This document is the language-neutral contract implemented by `paperforge-sdk` 0.2.0.
+The SDK version (`0.2.0`) and the protocol version (`0.1.0`) are separate from each
+tool's version (`ocr`, `trans`, `fetch`, `embed`).
 
 ## 1. Design goals
 
@@ -498,6 +498,21 @@ The SDK never stores credentials and does not impose a global config file:
   written to event files, `argv` (on supporting CLIs), or result metadata by the SDK.
 
 ## 7. Versioning, compatibility, and migration
+
+### Release `0.2.0` (Cargo workspace split, protocol `0.1.0` unchanged)
+
+- **Cargo workspace layout** (`resolver = "2"`):
+  - `crates/paperforge-protocol` — pure `serde` + `serde_json` crate owning the protocol
+    envelope types (`Artifact`, `ErrorInfo`, `PaperForgeError`, `RunResult`,
+    `ToolRequest`, `Event`, `ToolCapability`, constants) plus additive shared IR DTOs
+    (`DocumentIR`, `DocumentBlock`, `BibItem`, `GroundingAnchor`, `AnnotationSidecar`,
+    `RetrievalUnit`).
+  - `crates/paperforge-sdk` — existing SDK client crate re-exporting
+    `paperforge-protocol::*` via `models` with 100% backward-compatible public API,
+    plus `EmbedAdapter` (`embed.index`, `embed.search`, `embed.relations`,
+    `embed.models`, `embed.doctor`).
+  - `crates/paperforge-ground` and `crates/paperforge-zotero` — workspace member crates
+    providing evidence grounding/annotation anchors and Zotero SQLite/BBT integration.
 
 ### Release `0.1.4` (additive, protocol `0.1.0` unchanged)
 

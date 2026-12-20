@@ -2,12 +2,12 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/protocol-0.1.0-blue.svg)](docs/protocol.md)
-[![SDK](https://img.shields.io/badge/sdk-0.1.4-green.svg)](Cargo.toml)
+[![SDK](https://img.shields.io/badge/sdk-0.2.0-green.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产物、错误与能力发现协议。
 
-- SDK 版本：`0.1.4`
+- SDK 版本：`0.2.0`（Cargo Workspace：`paperforge-protocol`、`paperforge-sdk` + `EmbedAdapter`、`paperforge-ground`、`paperforge-zotero`）
 - 协议版本：`0.1.0`
 - 工具版本独立：`ocr` / `trans` / `fetch` 各自上报自己的版本
 - 不依赖 OCR、PDF、翻译、网络库；只依赖 `serde` / `serde_json` / `sha2` / `hex` / `thiserror`
@@ -20,7 +20,7 @@ PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产�
 
 ```toml
 [dependencies]
-paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.1.4" }
+paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.0" }
 ```
 
 本地开发：
@@ -155,6 +155,8 @@ let result = PaperForgeClient::new().run(
 
 事件顺序号单调递增；`event_file` 写 JSONL。`paperforge-trans` 以及支持 `--cancel-stdin` 的 `paperforge-ocr parse`、`paperforge-fetch`（`fetch.fetch`、`fetch.batch`、`fetch.search`、`fetch.render_pdf`、`fetch.export_paperforge`）均通过 `--cancel-stdin` 优雅取消（退码 `130`），其余操作在超时/取消时终止子进程。
 
+从 `0.1.4` 升级至 `0.2.0`：仓库升级为 Cargo Workspace（`resolver = "2"`），保持协议版本 `0.1.0` 与 `paperforge-sdk` 全部公开 API 100% 向后兼容；拆出仅依赖 `serde` / `serde_json` 的 `paperforge-protocol`（并新增共享 IR DTO：`DocumentIR`、`DocumentBlock`、`BibItem`、`GroundingAnchor`、`AnnotationSidecar`、`RetrievalUnit`），在 `paperforge-sdk` 中新增 `EmbedAdapter`（支持 `embed.index` / `embed.search` / `embed.relations` / `embed.models` / `embed.doctor`），并纳入 `paperforge-ground`（证据定位/标注锚点）与 `paperforge-zotero`（Zotero SQLite / BBT 集成）工作区成员 crate。
+
 从 `0.1.3` 升级至 `0.1.4`：保持协议版本 `0.1.0` 不变，新增可插拔 `pub trait ToolAdapter`、`ClientConfig::with_enabled_tools` / `with_adapter` / `with_env`、按工具懒加载能力缓存与 `invalidate_capability` / `set_tool_command`、`probe_tool` 5 秒超时、跨平台进程树终止（process-tree kill）、`RunOptions` `envs` / `cwd` / `hash_mode`、`redact_secrets` 密钥脱敏，并放宽 schema operation 正则。
 
 从 `0.1.2` 升级至 `0.1.3`：保持协议版本 `0.1.0` 不变，新增 `fetch.batch`、`fetch.jobs`、`fetch.sessions`、`fetch.unlock`、`fetch.schools`、`fetch.export_citations` 操作，支持按需探测 `--cancel-stdin` 与 `--no-config`（全 `fetch.*` 操作新增 `no_config` 选项），并补齐 `no_oa_version` / `blocked_by_host` 错误码文档。
@@ -183,11 +185,11 @@ PaperForge 系列已经跨语言：`fetch` / `trans` 是 Rust，`ocr` 是 Python
 
 ```bash
 cargo fmt --check
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-测试中包含一个跨平台假工具（`tests/fixtures/fake_pfsdk_tool.py`）覆盖 OCR/翻译/获取的流式事件、产物、错误和取消；真实工具手动集成测试见验证记录。
+测试中包含一个跨平台假工具（`crates/paperforge-sdk/tests/fixtures/fake_pfsdk_tool.py`）覆盖 OCR/翻译/获取的流式事件、产物、错误和取消；真实工具手动集成测试见验证记录。
 
 真实 `paperforge-fetch` 二进制的契约测试可按需运行（未设置环境变量时自动跳过，因此普通 CI 不依赖本地构建产物）：
 

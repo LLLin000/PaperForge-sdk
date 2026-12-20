@@ -1,4 +1,9 @@
-//! Protocol models for PaperForge SDK 0.1.0.
+//! Pure serde protocol envelopes and shared IR DTOs for PaperForge (protocol 0.1.0).
+//!
+//! This crate intentionally depends only on `serde` and `serde_json` so every
+//! tool in the PaperForge ecosystem (`fetch`, `ocr`, `trans`, `embed`,
+//! `ground`, `zotero`, and daemon hosts) can share the same wire types with
+//! minimal compile overhead.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -25,6 +30,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_artifact_media_type() -> String {
+    "application/octet-stream".to_string()
+}
+
+fn json_value<T: Serialize>(value: T) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
 /// A file or directory produced or materialized by a tool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Artifact {
@@ -38,10 +51,6 @@ pub struct Artifact {
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
-}
-
-fn default_artifact_media_type() -> String {
-    "application/octet-stream".to_string()
 }
 
 impl Artifact {
@@ -124,6 +133,23 @@ impl ErrorInfo {
     }
 }
 
+/// Error returned by `RunResult::raise_for_status`.
+#[derive(Debug, Clone)]
+pub struct PaperForgeError {
+    pub result: RunResult,
+}
+
+impl std::fmt::Display for PaperForgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.result.error {
+            Some(error) => write!(f, "{}: {}", error.code, error.message),
+            None => write!(f, "{} run {}", self.result.tool, self.result.status),
+        }
+    }
+}
+
+impl std::error::Error for PaperForgeError {}
+
 /// Unified result envelope returned by every SDK run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunResult {
@@ -183,11 +209,11 @@ impl RunResult {
     }
 
     /// Convert a failed/cancelled result into an error; successful/partial results pass through.
-    pub fn raise_for_status(self) -> Result<RunResult, Box<crate::error::PaperForgeError>> {
+    pub fn raise_for_status(self) -> Result<RunResult, Box<PaperForgeError>> {
         if self.is_ok() {
             Ok(self)
         } else {
-            Err(Box::new(crate::error::PaperForgeError { result: self }))
+            Err(Box::new(PaperForgeError { result: self }))
         }
     }
 
@@ -198,10 +224,6 @@ impl RunResult {
     pub fn to_json_pretty(&self) -> serde_json::Result<String> {
         serde_json::to_string_pretty(self)
     }
-}
-
-fn json_value<T: Serialize>(value: T) -> Value {
-    serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
 /// Operation request passed to `PaperForgeClient::run`.
@@ -267,6 +289,24 @@ impl ToolRequest {
             ),
         );
         request
+    }
+
+    pub fn embed_index(input_jsonl: impl AsRef<Path>, db_path: impl AsRef<Path>) -> Self {
+        Self::new("embed.index")
+            .input_path(input_jsonl)
+            .option("db", db_path.as_ref().to_string_lossy().into_owned())
+    }
+
+    pub fn embed_search(query: impl Into<String>, db_path: impl AsRef<Path>) -> Self {
+        Self::new("embed.search")
+            .input_string("query", query)
+            .option("db", db_path.as_ref().to_string_lossy().into_owned())
+    }
+
+    pub fn embed_relations(doc_id: impl Into<String>, db_path: impl AsRef<Path>) -> Self {
+        Self::new("embed.relations")
+            .input_string("doc_id", doc_id)
+            .option("db", db_path.as_ref().to_string_lossy().into_owned())
     }
 
     pub fn input_path(mut self, path: impl AsRef<Path>) -> Self {
@@ -378,5 +418,235 @@ impl ToolCapability {
             supports_cancel: true,
             details,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared additive IR & domain DTOs
+// ---------------------------------------------------------------------------
+
+/// Lightweight structural block within a [`DocumentIR`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DocumentBlock {
+    pub block_id: String,
+    pub page: u32,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+/// Host-agnostic structured document representation shared across OCR, ground,
+/// translation, and retrieval crates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DocumentIR {
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: String,
+    pub doc_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    #[serde(default)]
+    pub page_count: u32,
+    #[serde(default)]
+    pub blocks: Vec<DocumentBlock>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+impl Default for DocumentIR {
+    fn default() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            doc_id: String::new(),
+            title: None,
+            source_path: None,
+            page_count: 0,
+            blocks: Vec::new(),
+            metadata: Map::new(),
+        }
+    }
+}
+
+/// Bibliographic record exchanged between Zotero, fetch, and host libraries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BibItem {
+    pub item_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cite_key: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arxiv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, rename = "abstract", skip_serializing_if = "Option::is_none")]
+    pub abstract_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+/// Verified citation/evidence anchor mapping extracted text back to a PDF region.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct GroundingAnchor {
+    pub anchor_id: String,
+    pub doc_id: String,
+    pub page: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+/// Sidecar container carrying grounding anchors for one source document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnnotationSidecar {
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: String,
+    pub doc_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
+    #[serde(default)]
+    pub anchors: Vec<GroundingAnchor>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+impl Default for AnnotationSidecar {
+    fn default() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            doc_id: String::new(),
+            source_hash: None,
+            anchors: Vec::new(),
+            metadata: Map::new(),
+        }
+    }
+}
+
+/// Atomic retrieval unit shared between document extraction and embedding/search engines.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RetrievalUnit {
+    pub doc_id: String,
+    pub unit_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ir_dtos_roundtrip_json() {
+        let doc = DocumentIR {
+            doc_id: "doc-1".to_string(),
+            title: Some("Sample Paper".to_string()),
+            source_path: Some(PathBuf::from("paper.pdf")),
+            page_count: 10,
+            blocks: vec![DocumentBlock {
+                block_id: "b-1".to_string(),
+                page: 1,
+                role: "body".to_string(),
+                text: "Hello world".to_string(),
+                bbox: Some([0.0, 0.0, 100.0, 20.0]),
+                section_path: vec!["Introduction".to_string()],
+                metadata: Map::new(),
+            }],
+            ..DocumentIR::default()
+        };
+        let encoded = serde_json::to_string(&doc).unwrap();
+        let decoded: DocumentIR = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, doc);
+
+        let bib = BibItem {
+            item_key: "ABCD1234".to_string(),
+            cite_key: Some("smith2026".to_string()),
+            title: "Medical AI".to_string(),
+            authors: vec!["Smith, Alice".to_string()],
+            year: Some(2026),
+            doi: Some("10.1000/test".to_string()),
+            abstract_text: Some("Summary".to_string()),
+            ..BibItem::default()
+        };
+        let bib_json = serde_json::to_value(&bib).unwrap();
+        assert_eq!(bib_json["abstract"], "Summary");
+        let decoded_bib: BibItem = serde_json::from_value(bib_json).unwrap();
+        assert_eq!(decoded_bib, bib);
+
+        let sidecar = AnnotationSidecar {
+            doc_id: "doc-1".to_string(),
+            source_hash: Some("deadbeef".to_string()),
+            anchors: vec![GroundingAnchor {
+                anchor_id: "a-1".to_string(),
+                doc_id: "doc-1".to_string(),
+                page: 2,
+                block_id: Some("b-1".to_string()),
+                bbox: Some([10.0, 20.0, 200.0, 40.0]),
+                quote: "key finding".to_string(),
+                confidence: Some(0.95),
+                method: Some("exact".to_string()),
+                metadata: Map::new(),
+            }],
+            ..AnnotationSidecar::default()
+        };
+        let decoded_sidecar: AnnotationSidecar =
+            serde_json::from_str(&serde_json::to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(decoded_sidecar, sidecar);
+
+        let unit = RetrievalUnit {
+            doc_id: "doc-1".to_string(),
+            unit_id: "u-1".to_string(),
+            kind: "body".to_string(),
+            section_path: vec!["Results".to_string()],
+            page: Some(3),
+            block_id: Some("b-7".to_string()),
+            text: "Sensitivity was 94%.".to_string(),
+            metadata: Map::new(),
+        };
+        let decoded_unit: RetrievalUnit =
+            serde_json::from_str(&serde_json::to_string(&unit).unwrap()).unwrap();
+        assert_eq!(decoded_unit, unit);
     }
 }

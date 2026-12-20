@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 #[test]
 fn versions_are_independent() {
-    assert_eq!(SDK_VERSION, "0.1.4");
+    assert_eq!(SDK_VERSION, "0.2.0");
     assert_eq!(PROTOCOL_VERSION, "0.1.0");
 }
 
@@ -67,7 +67,7 @@ fn run_result_roundtrip_and_raise_for_status() {
 #[test]
 fn bundled_schema_is_valid_json_with_definitions() {
     let schema: serde_json::Value = serde_json::from_str(include_str!(
-        "../protocol/paperforge-protocol-0.1.0.schema.json"
+        "../../../protocol/paperforge-protocol-0.1.0.schema.json"
     ))
     .unwrap();
     let defs = schema["$defs"].as_object().unwrap();

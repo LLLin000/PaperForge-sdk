@@ -262,9 +262,12 @@ impl FetchAdapter {
             )?);
         }
         if let Some(path) = out_path.as_deref() {
-            if let Some(artifact) =
-                artifact_for_existing_with_mode("identifier_queue", path, "text/plain", ctx.hash_mode)?
-            {
+            if let Some(artifact) = artifact_for_existing_with_mode(
+                "identifier_queue",
+                path,
+                "text/plain",
+                ctx.hash_mode,
+            )? {
                 artifacts.push(artifact);
             }
         }
@@ -1407,8 +1410,13 @@ impl FetchAdapter {
             }
             let mut art_meta = Map::new();
             art_meta.insert("format".to_string(), Value::String(cli_format.to_string()));
-            let artifact =
-                artifact_for_file_with_mode("citations", path, media_type, art_meta, ctx.hash_mode)?;
+            let artifact = artifact_for_file_with_mode(
+                "citations",
+                path,
+                media_type,
+                art_meta,
+                ctx.hash_mode,
+            )?;
             let abs = artifact.path.to_string_lossy().into_owned();
             metadata.insert("path".to_string(), Value::String(abs.clone()));
             done.insert("path".to_string(), Value::String(abs));
@@ -1951,7 +1959,13 @@ fn render_artifact(
             metadata,
         })
     } else {
-        artifact_for_file_with_mode("generated_pdf", path, "application/pdf", metadata, hash_mode)
+        artifact_for_file_with_mode(
+            "generated_pdf",
+            path,
+            "application/pdf",
+            metadata,
+            hash_mode,
+        )
     }
 }
 

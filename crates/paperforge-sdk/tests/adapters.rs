@@ -1109,10 +1109,7 @@ impl ToolAdapter for CountingAdapter {
         if let Some(msg) = request.input.get("message") {
             metadata.insert("echo".to_string(), msg.clone());
         }
-        metadata.insert(
-            "env_count".to_string(),
-            Value::from(ctx.envs.len() as u64),
-        );
+        metadata.insert("env_count".to_string(), Value::from(ctx.envs.len() as u64));
         if let Some(cwd) = ctx.cwd.as_deref() {
             metadata.insert(
                 "cwd".to_string(),
@@ -1173,9 +1170,7 @@ fn custom_tool_adapter_registration_and_execution() {
     assert!(events
         .iter()
         .any(|e| e.stage == "echo" && e.state == "done"));
-    assert!(events
-        .iter()
-        .any(|e| e.stage == "run" && e.state == "done"));
+    assert!(events.iter().any(|e| e.stage == "run" && e.state == "done"));
 
     // Unsupported verb on custom tool
     let bad_verb = client.run(&ToolRequest::new("custom.nope"), RunOptions::default());
@@ -1211,6 +1206,7 @@ fn enabled_tools_hides_disabled_builtins_and_refuses_them_as_unsupported() {
             .with_ocr_command(ocr_cmd)
             .with_trans_command(fake_command("trans").unwrap())
             .with_fetch_command(fake_command("fetch").unwrap())
+            .with_embed_command(fake_command("embed").unwrap())
             .with_enabled_tools(["ocr"]),
     );
 
@@ -1218,6 +1214,7 @@ fn enabled_tools_hides_disabled_builtins_and_refuses_them_as_unsupported() {
     assert!(client.capability("ocr").is_some());
     assert!(client.capability("trans").is_none());
     assert!(client.capability("fetch").is_none());
+    assert!(client.capability("embed").is_none());
 
     let caps = client.capabilities();
     assert_eq!(caps.len(), 1);
@@ -1231,6 +1228,10 @@ fn enabled_tools_hides_disabled_builtins_and_refuses_them_as_unsupported() {
     assert_eq!(fetch_res.status, STATUS_FAILED);
     assert_eq!(fetch_res.error.as_ref().unwrap().code, "unsupported");
 
+    let embed_res = client.run(&ToolRequest::new("embed.doctor"), RunOptions::default());
+    assert_eq!(embed_res.status, STATUS_FAILED);
+    assert_eq!(embed_res.error.as_ref().unwrap().code, "unsupported");
+
     let ocr_res = client.run(&ToolRequest::new("ocr.doctor"), RunOptions::default());
     assert_eq!(ocr_res.status, STATUS_SUCCEEDED, "{:?}", ocr_res.error);
 }
@@ -1243,6 +1244,7 @@ fn lazy_probing_invalidation_and_set_tool_command() {
 
     let client = PaperForgeClient::with_config(
         ClientConfig::new()
+            .with_enabled_tools(["ocr", "trans", "fetch"])
             .with_adapter(Arc::new(CountingAdapter::new(
                 "ocr",
                 "ocr.ping",
@@ -1504,7 +1506,11 @@ fn env_and_cwd_forwarding_and_precedence_across_layers() {
             .env("PF_TEST_LAYER", "from-run")
             .cwd(&run_dir),
     );
-    assert_eq!(res_run_key.status, STATUS_SUCCEEDED, "{:?}", res_run_key.error);
+    assert_eq!(
+        res_run_key.status, STATUS_SUCCEEDED,
+        "{:?}",
+        res_run_key.error
+    );
     assert_eq!(
         fs::read_to_string(out_run_key.join("env_api_key.txt")).unwrap(),
         "run-key"
@@ -1526,9 +1532,204 @@ fn env_and_cwd_forwarding_and_precedence_across_layers() {
             .option("api_key", "option-key"),
         RunOptions::new().env("PAPERFORGE_TRANS_API_KEY", "run-key"),
     );
-    assert_eq!(res_opt_key.status, STATUS_SUCCEEDED, "{:?}", res_opt_key.error);
+    assert_eq!(
+        res_opt_key.status, STATUS_SUCCEEDED,
+        "{:?}",
+        res_opt_key.error
+    );
     assert_eq!(
         fs::read_to_string(out_opt_key.join("env_api_key.txt")).unwrap(),
         "option-key"
+    );
+}
+
+#[test]
+fn embed_operations_env_key_progress_and_cancel() {
+    let Some(embed_cmd) = fake_command("embed") else {
+        eprintln!("python not available; skipping embed adapter test");
+        return;
+    };
+    let temp = TempDir::new("embed");
+    let units = temp.0.join("units.jsonl");
+    let db = temp.0.join("index.sqlite");
+    write_dummy(
+        &units,
+        b"{\"doc_id\":\"d1\",\"unit_id\":\"u1\",\"text\":\"hello\"}\n",
+    );
+
+    let client = PaperForgeClient::with_config(
+        ClientConfig::new()
+            .with_embed_command(embed_cmd)
+            .with_env("PF_TEST_LAYER", "from-client"),
+    );
+    let cap = client.capability("embed").expect("embed capability");
+    assert!(cap.available);
+    assert_eq!(cap.tool_version, "0.1.0-fake");
+    for op in [
+        "embed.index",
+        "embed.search",
+        "embed.relations",
+        "embed.models",
+        "embed.doctor",
+    ] {
+        assert!(cap.operations.contains(&op.to_string()), "missing {op}");
+    }
+
+    // 1. embed.doctor + env/cwd forwarding
+    let doctor = client.run(
+        &ToolRequest::new("embed.doctor")
+            .option("model_dir", temp.0.to_string_lossy().into_owned()),
+        RunOptions::new().env("PF_TEST_RUN", "ok").cwd(&temp.0),
+    );
+    assert_eq!(doctor.status, STATUS_SUCCEEDED, "{:?}", doctor.error);
+    assert_eq!(doctor.metadata["fts5_available"], true);
+    assert_eq!(doctor.metadata["env"]["PF_TEST_LAYER"], "from-client");
+    assert_eq!(doctor.metadata["env"]["PF_TEST_RUN"], "ok");
+
+    // 2. embed.models
+    let models = client.run(
+        &ToolRequest::new("embed.models").option("no_hash", true),
+        RunOptions::default(),
+    );
+    assert_eq!(models.status, STATUS_SUCCEEDED, "{:?}", models.error);
+    assert_eq!(models.metadata["no_hash"], true);
+    assert_eq!(models.metadata["models"].as_array().unwrap().len(), 1);
+
+    // 3. embed.index streams stderr progress, injects api_key via env only, respects hash_mode
+    let mut events = Vec::new();
+    let mut on_event = |event: &Event| events.push(event.clone());
+    let indexed = client.run(
+        &ToolRequest::embed_index(&units, &db)
+            .option("provider", "openai")
+            .option("model", "text-embedding-3-small")
+            .option("api_key", "sk-embed-super-secret-12345")
+            .option("batch_size", 64),
+        RunOptions::new()
+            .on_event(&mut on_event)
+            .hash_mode(ArtifactHashMode::Always),
+    );
+    assert_eq!(indexed.status, STATUS_SUCCEEDED, "{:?}", indexed.error);
+    let db_artifact = indexed.artifact("embed_index_db").expect("embed_index_db");
+    assert_eq!(db_artifact.media_type, "application/x-sqlite3");
+    assert!(db_artifact.sha256.is_some());
+    assert!(events.iter().any(|e| e.stage == "index"
+        && e.state == "progress"
+        && e.payload["event"] == "index_progress"));
+
+    let inv: Value =
+        serde_json::from_str(&fs::read_to_string(temp.0.join("embed_invocation.json")).unwrap())
+            .unwrap();
+    assert_eq!(inv["api_key_env"], "sk-embed-super-secret-12345");
+    assert!(
+        !inv["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg.as_str().unwrap_or("").contains("sk-embed-super-secret")),
+        "api_key must never appear in argv"
+    );
+
+    let skipped_hash = client.run(
+        &ToolRequest::embed_index(&units, &db).option("provider", "hash"),
+        RunOptions::new().hash_mode(ArtifactHashMode::Skip),
+    );
+    assert_eq!(skipped_hash.status, STATUS_SUCCEEDED);
+    assert!(skipped_hash
+        .artifact("embed_index_db")
+        .unwrap()
+        .sha256
+        .is_none());
+
+    // 4. embed.search + api_key env injection
+    let search = client.run(
+        &ToolRequest::embed_search("survival analysis", &db)
+            .option("mode", "hybrid")
+            .option("rewrite", true)
+            .option("rerank", true)
+            .option("limit", 5)
+            .option("api_key", "sk-search-secret-9999"),
+        RunOptions::default(),
+    );
+    assert_eq!(search.status, STATUS_SUCCEEDED, "{:?}", search.error);
+    assert_eq!(search.metadata["mode"], "hybrid");
+    assert_eq!(search.metadata["rewrite"], true);
+    assert_eq!(search.metadata["rerank"], true);
+    assert_eq!(search.metadata["has_api_key_env"], true);
+    assert_eq!(search.metadata["api_key_in_argv"], false);
+    assert_eq!(search.metadata["hits"].as_array().unwrap().len(), 1);
+
+    // 5. embed.relations
+    let relations = client.run(
+        &ToolRequest::embed_relations("d1", &db).option("limit", 3),
+        RunOptions::default(),
+    );
+    assert_eq!(relations.status, STATUS_SUCCEEDED, "{:?}", relations.error);
+    assert_eq!(relations.metadata["doc_id"], "d1");
+    assert_eq!(relations.metadata["limit"], "3");
+
+    // 6. Unknown option rejected
+    let bad = client.run(
+        &ToolRequest::embed_search("q", &db).option("bogus_flag", true),
+        RunOptions::default(),
+    );
+    assert_eq!(bad.status, STATUS_FAILED);
+    assert_eq!(bad.error.as_ref().unwrap().code, "invalid_input");
+
+    // 7. Secret redaction on failed JSON envelope
+    let fail_units = temp.0.join("fail_secret.jsonl");
+    write_dummy(&fail_units, b"{}\n");
+    let failed = client.run(
+        &ToolRequest::embed_index(&fail_units, &db),
+        RunOptions::default(),
+    );
+    assert_eq!(failed.status, STATUS_FAILED);
+    let err = failed.error.as_ref().unwrap();
+    assert_eq!(err.code, "auth_missing");
+    assert!(!err.message.contains("secret_embed_token_9999"));
+    assert!(err.message.contains("Bearer [REDACTED]"));
+
+    // 8. Graceful cancel via --cancel-stdin (exit 130 -> STATUS_CANCELLED)
+    let cancel_units = temp.0.join("wait_cancel.jsonl");
+    write_dummy(&cancel_units, b"{}\n");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let cancelled = client.run(
+        &ToolRequest::embed_index(&cancel_units, &db),
+        RunOptions::new()
+            .cancel(cancel)
+            .timeout(Duration::from_secs(10)),
+    );
+    handle.join().unwrap();
+    assert_eq!(cancelled.status, STATUS_CANCELLED, "{cancelled:?}");
+    assert_eq!(cancelled.error.as_ref().unwrap().code, "cancelled");
+
+    // 9. set_tool_command("embed", ...) swaps to embed-legacy (no --cancel-stdin flag)
+    let Some(legacy_cmd) = fake_command("embed-legacy") else {
+        return;
+    };
+    client.set_tool_command("embed", legacy_cmd).unwrap();
+    let legacy_res = client.run(
+        &ToolRequest::embed_index(&units, &db),
+        RunOptions::default(),
+    );
+    assert_eq!(
+        legacy_res.status, STATUS_SUCCEEDED,
+        "{:?}",
+        legacy_res.error
+    );
+    let legacy_inv: Value =
+        serde_json::from_str(&fs::read_to_string(temp.0.join("embed_invocation.json")).unwrap())
+            .unwrap();
+    assert!(
+        !legacy_inv["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg.as_str() == Some("--cancel-stdin")),
+        "legacy embed should not receive --cancel-stdin"
     );
 }

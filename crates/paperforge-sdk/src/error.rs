@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::models::{ErrorInfo, RunResult, STATUS_CANCELLED, STATUS_FAILED};
+use crate::models::{ErrorInfo, STATUS_CANCELLED, STATUS_FAILED};
 
 #[derive(Debug, Error)]
 pub enum SdkError {
@@ -383,22 +383,7 @@ fn redact_line_secrets(line: &str) -> String {
     out
 }
 
-/// Error returned by `RunResult::raise_for_status`.
-#[derive(Debug, Clone)]
-pub struct PaperForgeError {
-    pub result: RunResult,
-}
-
-impl std::fmt::Display for PaperForgeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.result.error {
-            Some(error) => write!(f, "{}: {}", error.code, error.message),
-            None => write!(f, "{} run {}", self.result.tool, self.result.status),
-        }
-    }
-}
-
-impl std::error::Error for PaperForgeError {}
+pub use paperforge_protocol::PaperForgeError;
 
 #[cfg(test)]
 mod tests {

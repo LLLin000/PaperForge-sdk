@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::adapters::embed::EmbedAdapter;
 use crate::adapters::fetch::FetchAdapter;
 use crate::adapters::ocr::OcrAdapter;
 use crate::adapters::trans::TransAdapter;
@@ -31,7 +32,8 @@ fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 }
 
 fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Optional overrides for tool executables, enabled built-ins, custom adapters,
@@ -41,6 +43,7 @@ pub struct ClientConfig {
     pub ocr_command: Option<ToolCommand>,
     pub trans_command: Option<ToolCommand>,
     pub fetch_command: Option<ToolCommand>,
+    pub embed_command: Option<ToolCommand>,
     pub enabled_tools: Option<Vec<String>>,
     pub custom_adapters: Vec<Arc<dyn ToolAdapter>>,
     pub default_envs: Vec<(String, String)>,
@@ -57,6 +60,7 @@ impl fmt::Debug for ClientConfig {
             .field("ocr_command", &self.ocr_command)
             .field("trans_command", &self.trans_command)
             .field("fetch_command", &self.fetch_command)
+            .field("embed_command", &self.embed_command)
             .field("enabled_tools", &self.enabled_tools)
             .field("custom_adapters", &adapter_names)
             .field("default_envs", &self.default_envs)
@@ -84,6 +88,11 @@ impl ClientConfig {
         self
     }
 
+    pub fn with_embed_command(mut self, command: ToolCommand) -> Self {
+        self.embed_command = Some(command);
+        self
+    }
+
     pub fn with_ocr_binary(mut self, path: impl Into<PathBuf>) -> Self {
         self.ocr_command = Some(ToolCommand::new(path));
         self
@@ -99,7 +108,12 @@ impl ClientConfig {
         self
     }
 
-    /// Restrict which built-in tools (`ocr`, `trans`, `fetch`) are registered.
+    pub fn with_embed_binary(mut self, path: impl Into<PathBuf>) -> Self {
+        self.embed_command = Some(ToolCommand::new(path));
+        self
+    }
+
+    /// Restrict which built-in tools (`ocr`, `trans`, `fetch`, `embed`) are registered.
     /// Custom adapters added via [`Self::with_adapter`] are always registered.
     pub fn with_enabled_tools<I, S>(mut self, tools: I) -> Self
     where
@@ -255,6 +269,16 @@ impl PaperForgeClient {
                 ))),
             );
         }
+        if is_enabled("embed") {
+            adapters.insert(
+                "embed".to_string(),
+                Arc::new(EmbedAdapter::new(resolve_command(
+                    config.embed_command,
+                    "PAPERFORGE_EMBED_BIN",
+                    "paperforge-embed",
+                ))),
+            );
+        }
 
         for adapter in config.custom_adapters {
             adapters.insert(adapter.tool_name().to_string(), adapter);
@@ -328,13 +352,14 @@ impl PaperForgeClient {
         write_lock(&self.capabilities).remove(&name);
     }
 
-    /// Update the executable command for a built-in tool (`ocr`, `trans`, or
-    /// `fetch`) and invalidate its cached capability.
+    /// Update the executable command for a built-in tool (`ocr`, `trans`,
+    /// `fetch`, or `embed`) and invalidate its cached capability.
     pub fn set_tool_command(&self, tool: &str, command: ToolCommand) -> Result<(), SdkError> {
         let adapter: Arc<dyn ToolAdapter> = match tool {
             "ocr" => Arc::new(OcrAdapter::new(command)),
             "trans" => Arc::new(TransAdapter::new(command)),
             "fetch" => Arc::new(FetchAdapter::new(command)),
+            "embed" => Arc::new(EmbedAdapter::new(command)),
             other => {
                 return Err(SdkError::invalid(format!(
                     "cannot set command for non-builtin tool `{other}`; use register_adapter instead"

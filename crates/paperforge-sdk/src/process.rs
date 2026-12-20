@@ -343,12 +343,12 @@ mod fallback_group {
     }
 }
 
-#[cfg(windows)]
-use win_job::ProcessTreeGuard;
-#[cfg(unix)]
-use unix_group::ProcessTreeGuard;
 #[cfg(not(any(windows, unix)))]
 use fallback_group::ProcessTreeGuard;
+#[cfg(unix)]
+use unix_group::ProcessTreeGuard;
+#[cfg(windows)]
+use win_job::ProcessTreeGuard;
 
 /// Run a command, forwarding stdout lines to `on_line` on the caller's thread.
 ///
@@ -374,6 +374,32 @@ pub fn run_process_in_dir(
     envs: &[(String, String)],
     cwd: Option<&Path>,
     on_line: &mut dyn FnMut(&str),
+) -> Result<ProcessOutput, SdkError> {
+    let mut ignore_stderr = |_line: &str| {};
+    run_process_with_stderr_in_dir(
+        command,
+        cancel,
+        timeout,
+        cancel_stdin,
+        envs,
+        cwd,
+        on_line,
+        &mut ignore_stderr,
+    )
+}
+
+/// Like [`run_process_in_dir`], additionally invoking `on_stderr` for each
+/// stderr line as it arrives (while still retaining the bounded stderr tail).
+#[allow(clippy::too_many_arguments)]
+pub fn run_process_with_stderr_in_dir(
+    command: &mut Command,
+    cancel: Option<Arc<AtomicBool>>,
+    timeout: Option<Duration>,
+    cancel_stdin: bool,
+    envs: &[(String, String)],
+    cwd: Option<&Path>,
+    on_line: &mut dyn FnMut(&str),
+    on_stderr: &mut dyn FnMut(&str),
 ) -> Result<ProcessOutput, SdkError> {
     for (key, value) in envs {
         command.env(key, value);
@@ -477,6 +503,7 @@ pub fn run_process_in_dir(
                 }
             }
             Ok(StreamItem::Stderr(line)) => {
+                on_stderr(&line);
                 push_stderr_line(&mut stderr_tail, line);
                 if post_exit_deadline.is_some() {
                     post_exit_deadline = Some(Instant::now() + POST_EXIT_DRAIN_QUIET);

@@ -1,0 +1,18 @@
+[package]
+name = "paperforge-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Independent Rust SDK and protocol client for PaperForge-ocr, PaperForge-trans, and PaperForge-fetch"
+license.workspace = true
+repository.workspace = true
+keywords = ["paperforge", "academic", "pdf", "ocr", "translation"]
+categories = ["api-bindings", "command-line-utilities"]
+
+[dependencies]
+paperforge-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true

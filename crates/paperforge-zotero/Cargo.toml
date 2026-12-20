@@ -1,0 +1,16 @@
+[package]
+name = "paperforge-zotero"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Read-only Zotero SQLite/library bridge for PaperForge"
+license.workspace = true
+repository.workspace = true
+keywords = ["paperforge", "zotero", "bibliography", "sqlite", "academic"]
+categories = ["database", "science"]
+
+[dependencies]
+paperforge-protocol.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true

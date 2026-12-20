@@ -1,0 +1,14 @@
+[package]
+name = "paperforge-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure serde protocol envelopes and shared IR DTOs for the PaperForge ecosystem"
+license.workspace = true
+repository.workspace = true
+keywords = ["paperforge", "protocol", "academic", "ir", "serde"]
+categories = ["data-structures", "encoding"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

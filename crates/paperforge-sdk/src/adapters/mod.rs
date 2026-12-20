@@ -1,5 +1,6 @@
-//! Pluggable tool adapter trait and built-in adapters (`ocr`, `trans`, `fetch`).
+//! Pluggable tool adapter trait and built-in adapters (`ocr`, `trans`, `fetch`, `embed`).
 
+pub(crate) mod embed;
 pub(crate) mod fetch;
 pub(crate) mod ocr;
 pub(crate) mod trans;
@@ -19,7 +20,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pluggable contract for any PaperForge tool or custom adapter.
 ///
-/// Built-in adapters (`ocr`, `trans`, `fetch`) and external/third-party tools
+/// Built-in adapters (`ocr`, `trans`, `fetch`, `embed`) and external/third-party tools
 /// both implement `ToolAdapter` and register with [`crate::PaperForgeClient`].
 pub trait ToolAdapter: Send + Sync {
     /// Canonical tool prefix matching `<tool>.<verb>` operations (e.g. `"ocr"`).
