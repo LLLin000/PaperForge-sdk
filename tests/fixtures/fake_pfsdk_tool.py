@@ -41,8 +41,8 @@ def main() -> int:
         return ocr(tool, args)
     if tool in {"trans", "trans-legacy", "trans-degraded"}:
         return trans(tool, args)
-    if tool == "fetch":
-        return fetch(args)
+    if tool in {"fetch", "fetch-legacy"}:
+        return fetch(tool, args)
     print(f"unknown fake tool: {tool}", file=sys.stderr)
     return 2
 
@@ -265,22 +265,62 @@ def trans(tool: str, args: list[str]) -> int:
     return 0
 
 
-def fetch(args: list[str]) -> int:
+def fetch(tool: str, args: list[str]) -> int:
     if not args:
         print("missing fetch command", file=sys.stderr)
         return 2
+    if args[0] == "--help":
+        if tool == "fetch-legacy":
+            print("usage: paperforge-fetch <COMMAND>\nCommands: fetch, search, render-pdf, export-paperforge, doctor, config")
+        else:
+            print(
+                "usage: paperforge-fetch [--no-config] <COMMAND>\n"
+                "Commands: fetch, batch, search, jobs, sessions, unlock, schools, "
+                "export-citations, render-pdf, export-paperforge, doctor, config"
+            )
+        return 0
+
+    no_config = False
+    if args[0] == "--no-config":
+        if tool == "fetch-legacy":
+            print("unexpected argument '--no-config'", file=sys.stderr)
+            return 2
+        no_config = True
+        args = args[1:]
+        if not args:
+            print("missing fetch command after --no-config", file=sys.stderr)
+            return 2
+
     command = args[0]
+    if command == "fetch" and "--help" in args:
+        if tool == "fetch-legacy":
+            print("usage: paperforge-fetch fetch [IDENTIFIERS] [--jsonl]")
+        else:
+            print("usage: paperforge-fetch fetch [IDENTIFIERS] [--cancel-stdin] [--jsonl]")
+        return 0
+    if command == "schools" and "--help" in args:
+        if tool == "fetch-legacy":
+            print("error: unrecognized subcommand 'schools'", file=sys.stderr)
+            return 2
+        print("usage: paperforge-fetch schools [QUERY] [--json]")
+        return 0
+
     if command == "search":
         query = args[1]
+        if query == "wait_cancel" and has_flag(args, "--cancel-stdin"):
+            line = sys.stdin.readline().strip()
+            if line == "cancel":
+                return 130
         payload = {
             "query": query,
             "total_estimated": 1,
             "elapsed_ms": 5,
-            "source_stats": [{"source": "fake", "hits": 1}],
+            "source_stats": [{"source": "fake", "hits": 1, "no_config": no_config}],
             "hits": [{"doi": "10.1000/fake", "title": "Fake paper"}],
         }
         print(json.dumps(payload), flush=True)
         return 0
+
     if command == "fetch":
         identifiers = []
         index = 1
@@ -289,8 +329,18 @@ def fetch(args: list[str]) -> int:
             index += 1
         output_dir = Path(arg_value(args, "--output-dir", ".") or ".")
         output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "fetch_invocation.json").write_text(
+            json.dumps({"argv": args, "no_config": no_config}, ensure_ascii=False),
+            encoding="utf-8",
+        )
         dry_run = has_flag(args, "--dry-run")
         for identifier in identifiers:
+            if identifier == "wait_cancel" and has_flag(args, "--cancel-stdin"):
+                emit({"doi": "10.1000/wait", "status": "FETCHED_OA", "message": "waiting"})
+                line = sys.stdin.readline().strip()
+                if line == "cancel":
+                    return 130
+                continue
             if identifier == "sleep":
                 time.sleep(30)
                 continue
@@ -333,6 +383,206 @@ def fetch(args: list[str]) -> int:
                 },
             })
         return 0
+
+    if command == "batch":
+        file_arg = args[1] if len(args) > 1 and not args[1].startswith("--") else None
+        resume_id = arg_value(args, "--resume")
+        output_dir = Path(arg_value(args, "--output-dir", ".") or ".")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "batch_invocation.json").write_text(
+            json.dumps(
+                {
+                    "argv": args,
+                    "no_config": no_config,
+                    "file": file_arg,
+                    "resume": resume_id,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        if resume_id == "wait_cancel" and has_flag(args, "--cancel-stdin"):
+            emit({"doi": "10.1000/batch-wait", "status": "FETCHED_OA"})
+            line = sys.stdin.readline().strip()
+            if line == "cancel":
+                return 130
+            return 0
+        items: list[str] = []
+        if file_arg is not None:
+            for raw_line in Path(file_arg).read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if line:
+                    items.append(line)
+        elif resume_id is not None:
+            items.append(f"resumed:{resume_id}")
+        for idx, item in enumerate(items, start=1):
+            if item == "wait_cancel" and has_flag(args, "--cancel-stdin"):
+                emit({"doi": "10.1000/batch-wait", "status": "FETCHED_OA"})
+                line = sys.stdin.readline().strip()
+                if line == "cancel":
+                    return 130
+                continue
+            if item == "fail":
+                emit({
+                    "schema": 1,
+                    "doi": "10.1000/batch-fail",
+                    "status": "NO_OA_VERSION",
+                    "message": "no open access copy",
+                })
+                continue
+            pdf = output_dir / f"batch_{idx}.pdf"
+            pdf.write_bytes(b"%PDF-1.4 fake batch")
+            emit({
+                "schema": 1,
+                "doi": item if item.startswith("10.") else f"10.1000/batch-{idx}",
+                "input": item,
+                "status": "FETCHED_OA",
+                "artifact": {
+                    "path": str(pdf),
+                    "sha256": f"batchsha{idx}",
+                    "bytes": 19,
+                    "format": "pdf",
+                    "source": "openalex",
+                    "verification": "verified",
+                },
+            })
+        return 0
+
+    if command == "jobs":
+        action = args[1] if len(args) > 1 and not args[1].startswith("--") else "list"
+        job_id = arg_value(args, "--job-id")
+        if action == "list":
+            print(
+                json.dumps([
+                    {
+                        "job_id": "job-1",
+                        "name": "demo-batch",
+                        "state": "completed",
+                        "total": 2,
+                        "ready_count": 2,
+                        "failed_count": 0,
+                        "no_config": no_config,
+                    }
+                ]),
+                flush=True,
+            )
+            return 0
+        print(
+            json.dumps({
+                "job_id": job_id,
+                "action": action,
+                "state": action,
+                "total": 2,
+                "ready_count": 1,
+                "failed_count": 1,
+                "use_daemon": has_flag(args, "--use-daemon"),
+                "daemon_addr": arg_value(args, "--daemon-addr"),
+                "no_config": no_config,
+            }),
+            flush=True,
+        )
+        return 0
+
+    if command == "sessions":
+        print(
+            json.dumps({
+                "local": has_flag(args, "--local"),
+                "daemon_addr": arg_value(args, "--daemon-addr"),
+                "no_config": no_config,
+                "vault_path": "/tmp/fake-vault.json",
+                "campus_direct": False,
+                "entries": [{"publisher": "elsevier", "valid": True}],
+            }),
+            flush=True,
+        )
+        return 0
+
+    if command == "unlock":
+        doi = arg_value(args, "--doi")
+        if doi == "10.1000/not-entitled":
+            print(
+                json.dumps({
+                    "ok": False,
+                    "channel": arg_value(args, "--channel") or "browser",
+                    "result": {
+                        "doi": doi,
+                        "status": "NOT_ENTITLED",
+                        "message": "institution is not subscribed",
+                    },
+                }),
+                flush=True,
+            )
+            return 0
+        print(
+            json.dumps({
+                "ok": True,
+                "action_id": arg_value(args, "--action-id"),
+                "doi": doi,
+                "url": arg_value(args, "--url"),
+                "channel": arg_value(args, "--channel") or "browser",
+                "timeout_secs": arg_value(args, "--timeout-secs"),
+                "use_daemon": has_flag(args, "--use-daemon"),
+                "daemon_addr": arg_value(args, "--daemon-addr"),
+                "no_config": no_config,
+            }),
+            flush=True,
+        )
+        return 0
+
+    if command == "schools":
+        if tool == "fetch-legacy":
+            print("error: unrecognized subcommand 'schools'", file=sys.stderr)
+            return 2
+        query = args[1] if len(args) > 1 and not args[1].startswith("--") else None
+        presets = [
+            {"id": "zju", "name": "Zhejiang University", "kind": "wrd", "source": "top-level", "no_config": no_config},
+            {"id": "pku", "name": "Peking University", "kind": "carsi", "source": "top-level", "no_config": no_config},
+            {"id": "ezproxy_generic", "name": "Generic EZproxy", "kind": "ezproxy", "source": "top-level", "no_config": no_config},
+        ]
+        if query:
+            q = query.lower()
+            presets = [
+                p for p in presets
+                if q in p["id"].lower() or q in p["name"].lower() or q in p["kind"].lower()
+            ]
+        print(json.dumps(presets), flush=True)
+        return 0
+
+    if command == "config" and len(args) > 1 and args[1] == "schools":
+        query = args[2] if len(args) > 2 and not args[2].startswith("--") else None
+        presets = [
+            {"id": "zju", "name": "Zhejiang University", "kind": "wrd", "source": "config-fallback"},
+            {"id": "pku", "name": "Peking University", "kind": "carsi", "source": "config-fallback"},
+        ]
+        if query:
+            q = query.lower()
+            presets = [
+                p for p in presets
+                if q in p["id"].lower() or q in p["name"].lower() or q in p["kind"].lower()
+            ]
+        print(json.dumps(presets), flush=True)
+        return 0
+
+    if command == "export-citations":
+        fmt = arg_value(args, "--format", "bib") or "bib"
+        out = arg_value(args, "--out")
+        if fmt == "ris":
+            content = "TY  - JOUR\nDO  - 10.1000/ok\nTI  - Fake paper\nER  - \n"
+        elif fmt == "csl":
+            content = json.dumps([{"id": "fake2026", "DOI": "10.1000/ok", "title": "Fake paper"}])
+        elif fmt == "enw":
+            content = "%0 Journal Article\n%R 10.1000/ok\n%T Fake paper\n"
+        else:
+            content = "@article{fake2026,\n  doi = {10.1000/ok},\n  title = {Fake paper}\n}\n"
+        if out:
+            out_path = Path(out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(content, encoding="utf-8")
+            print(str(out_path), flush=True)
+        else:
+            print(content, end="", flush=True)
+        return 0
+
     if command == "render-pdf":
         target = args[1]
         out = arg_value(args, "--out") or str(Path(target).with_suffix(".journal.pdf"))
@@ -346,8 +596,11 @@ def fetch(args: list[str]) -> int:
             "sha256": "rendersha",
             "bytes": 19,
             "verification": "verified",
+            "no_config": no_config,
+            "cancel_stdin": has_flag(args, "--cancel-stdin"),
         }), flush=True)
         return 0
+
     if command == "export-paperforge":
         out_dir = Path(arg_value(args, "--out-dir", ".") or ".")
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -382,9 +635,20 @@ def fetch(args: list[str]) -> int:
         }
         print(json.dumps(payload), flush=True)
         return 0
+
     if command == "doctor":
-        print(json.dumps({"ok": True, "version": "0.1.0-fake"}), flush=True)
+        print(
+            json.dumps({
+                "ok": True,
+                "version": "0.1.0-fake",
+                "browser_detected": True,
+                "widget_available": True,
+                "no_config": no_config,
+            }),
+            flush=True,
+        )
         return 0
+
     print(f"unknown fetch command: {command}", file=sys.stderr)
     return 2
 

@@ -103,9 +103,24 @@ fn capabilities_report_independent_tool_versions() {
     assert!(capabilities["trans"]
         .operations
         .contains(&"trans.doctor".to_string()));
-    assert!(capabilities["fetch"]
-        .operations
-        .contains(&"fetch.fetch".to_string()));
+    for op in [
+        "fetch.search",
+        "fetch.fetch",
+        "fetch.batch",
+        "fetch.render_pdf",
+        "fetch.export_paperforge",
+        "fetch.doctor",
+        "fetch.jobs",
+        "fetch.sessions",
+        "fetch.unlock",
+        "fetch.schools",
+        "fetch.export_citations",
+    ] {
+        assert!(
+            capabilities["fetch"].operations.contains(&op.to_string()),
+            "missing fetch operation: {op}"
+        );
+    }
 }
 
 #[test]
@@ -680,4 +695,364 @@ fn trans_translate_falls_back_on_legacy_cli() {
         .collect();
     assert!(argv.contains(&"--ocr-config"), "argv: {argv:?}");
     assert!(!argv.contains(&"--ocr-config-file"), "argv: {argv:?}");
+}
+
+#[test]
+fn fetch_graceful_cancel_via_cancel_stdin_exit_130_and_no_config() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping fetch cancel-stdin test");
+        return;
+    };
+    let temp = TempDir::new("fetch-cancel-stdin");
+    let output_dir = temp.0.join("out");
+    let request = ToolRequest::fetch_fetch(&["wait_cancel".to_string()], &output_dir)
+        .option("no_config", true);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mut events: Vec<Event> = Vec::new();
+    let mut callback = |event: &Event| {
+        if event.stage == "fetch" && event.state == "progress" {
+            flag.store(true, Ordering::Relaxed);
+        }
+        events.push(event.clone());
+    };
+    let result = client.run(
+        &request,
+        RunOptions::default()
+            .on_event(&mut callback)
+            .cancel(cancel)
+            .timeout(Duration::from_secs(10)),
+    );
+    drop(callback);
+    assert_eq!(result.status, STATUS_CANCELLED, "{:?}", result.error);
+    assert_eq!(result.error.as_ref().unwrap().code, "cancelled");
+    assert!(events
+        .iter()
+        .any(|event| event.stage == "fetch" && event.state == "progress"));
+
+    let inv: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("fetch_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inv["no_config"], true);
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(argv.contains(&"--cancel-stdin"), "argv: {argv:?}");
+
+    // Verify no_config also reaches fetch.doctor and fetch.render_pdf with --cancel-stdin
+    let doctor = client.run(
+        &ToolRequest::new("fetch.doctor").option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(doctor.status, STATUS_SUCCEEDED);
+    assert_eq!(doctor.metadata["no_config"], true);
+    assert_eq!(doctor.metadata["browser_detected"], true);
+    assert_eq!(doctor.metadata["widget_available"], true);
+
+    let rendered = client.run(
+        &ToolRequest::new("fetch.render_pdf")
+            .input_string("target", "10.1000/fake")
+            .output_dir(temp.0.join("pdf"))
+            .option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(rendered.status, STATUS_SUCCEEDED);
+    assert_eq!(rendered.metadata["no_config"], true);
+    assert_eq!(rendered.metadata["cancel_stdin"], true);
+
+    // Verify fetch.search also cancels gracefully via --cancel-stdin (exit 130)
+    let search_cancel = Arc::new(AtomicBool::new(false));
+    let search_flag = search_cancel.clone();
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        search_flag.store(true, Ordering::Relaxed);
+    });
+    let search_res = client.run(
+        &ToolRequest::fetch_search("wait_cancel").option("no_config", true),
+        RunOptions::default()
+            .cancel(search_cancel)
+            .timeout(Duration::from_secs(10)),
+    );
+    handle.join().unwrap();
+    assert_eq!(
+        search_res.status, STATUS_CANCELLED,
+        "{:?}",
+        search_res.error
+    );
+    assert_eq!(search_res.error.as_ref().unwrap().code, "cancelled");
+}
+
+#[test]
+fn fetch_legacy_cli_skips_new_flags_and_falls_back_for_schools() {
+    let Some(cmd) = fake_command("fetch-legacy") else {
+        eprintln!("python not available; skipping legacy fetch test");
+        return;
+    };
+    let client = PaperForgeClient::with_config(ClientConfig::new().with_fetch_command(cmd));
+    let temp = TempDir::new("fetch-legacy");
+    let output_dir = temp.0.join("out");
+
+    let fetched = client.run(
+        &ToolRequest::fetch_fetch(&["ok".to_string()], &output_dir).option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(fetched.status, STATUS_SUCCEEDED, "{:?}", fetched.error);
+    let inv: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("fetch_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inv["no_config"], false);
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!argv.contains(&"--cancel-stdin"), "argv: {argv:?}");
+
+    let schools = client.run(
+        &ToolRequest::new("fetch.schools")
+            .option("query", "zju")
+            .option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(schools.status, STATUS_SUCCEEDED, "{:?}", schools.error);
+    assert_eq!(schools.metadata["count"], 1);
+    assert_eq!(schools.metadata["schools"][0]["id"], "zju");
+    assert_eq!(schools.metadata["schools"][0]["source"], "config-fallback");
+}
+
+#[test]
+fn fetch_batch_streams_progress_collects_artifacts_and_supports_cancel() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping fetch.batch test");
+        return;
+    };
+    let temp = TempDir::new("fetch-batch");
+    let queue = temp.0.join("dois.txt");
+    fs::write(&queue, "10.1000/one\nfail\n").unwrap();
+    let output_dir = temp.0.join("out");
+    let mut events: Vec<Event> = Vec::new();
+    let mut callback = |event: &Event| events.push(event.clone());
+
+    let request = ToolRequest::new("fetch.batch")
+        .input_path(&queue)
+        .output_dir(&output_dir)
+        .option("job_id", "batch-42")
+        .option("name", "test-batch")
+        .option("ensure_pdf", true)
+        .option("no_config", true);
+    let result = client.run(&request, RunOptions::default().on_event(&mut callback));
+    drop(callback);
+    assert_eq!(result.status, STATUS_PARTIAL, "{:?}", result.error);
+    assert_eq!(result.metadata["total"], 2);
+    assert_eq!(result.metadata["succeeded"], 1);
+    assert_eq!(result.metadata["failed"], 1);
+    assert_eq!(result.metadata["job_id"], "batch-42");
+    assert!(result.artifact("source_pdf").is_some());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.stage == "batch" && e.state == "progress")
+            .count(),
+        2
+    );
+    let inv: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("batch_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inv["no_config"], true);
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(argv.contains(&"--cancel-stdin"), "argv: {argv:?}");
+    assert!(argv.contains(&"--jsonl"), "argv: {argv:?}");
+
+    // Graceful cancel on batch --resume wait_cancel
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mut cancel_cb = |event: &Event| {
+        if event.stage == "batch" && event.state == "progress" {
+            flag.store(true, Ordering::Relaxed);
+        }
+    };
+    let cancelled = client.run(
+        &ToolRequest::new("fetch.batch")
+            .option("resume", "wait_cancel")
+            .output_dir(temp.0.join("out-cancel")),
+        RunOptions::default()
+            .on_event(&mut cancel_cb)
+            .cancel(cancel)
+            .timeout(Duration::from_secs(10)),
+    );
+    assert_eq!(cancelled.status, STATUS_CANCELLED, "{:?}", cancelled.error);
+    assert_eq!(cancelled.error.as_ref().unwrap().code, "cancelled");
+}
+
+#[test]
+fn fetch_jobs_sessions_unlock_schools_and_export_citations_work() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping fetch P2 operations test");
+        return;
+    };
+    let temp = TempDir::new("fetch-p2");
+
+    // fetch.jobs list & control
+    let jobs_list = client.run(
+        &ToolRequest::new("fetch.jobs")
+            .option("action", "list")
+            .option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(jobs_list.status, STATUS_SUCCEEDED, "{:?}", jobs_list.error);
+    assert_eq!(jobs_list.metadata["action"], "list");
+    assert_eq!(jobs_list.metadata["count"], 1);
+    assert_eq!(jobs_list.metadata["jobs"][0]["job_id"], "job-1");
+    assert_eq!(jobs_list.metadata["jobs"][0]["no_config"], true);
+
+    let jobs_retry = client.run(
+        &ToolRequest::new("fetch.jobs")
+            .option("action", "retry_failed")
+            .option("job_id", "job-1")
+            .option("use_daemon", true)
+            .option("daemon_addr", "127.0.0.1:18737"),
+        RunOptions::default(),
+    );
+    assert_eq!(
+        jobs_retry.status, STATUS_SUCCEEDED,
+        "{:?}",
+        jobs_retry.error
+    );
+    assert_eq!(jobs_retry.metadata["action"], "retry-failed");
+    assert_eq!(jobs_retry.metadata["job_id"], "job-1");
+    assert_eq!(jobs_retry.metadata["use_daemon"], true);
+
+    let jobs_missing_id = client.run(
+        &ToolRequest::new("fetch.jobs").option("action", "pause"),
+        RunOptions::default(),
+    );
+    assert_eq!(jobs_missing_id.status, STATUS_FAILED);
+    assert_eq!(
+        jobs_missing_id.error.as_ref().unwrap().code,
+        "invalid_input"
+    );
+
+    // fetch.sessions
+    let sessions = client.run(
+        &ToolRequest::new("fetch.sessions")
+            .option("local", true)
+            .option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(sessions.status, STATUS_SUCCEEDED, "{:?}", sessions.error);
+    assert_eq!(sessions.metadata["local"], true);
+    assert_eq!(sessions.metadata["no_config"], true);
+    assert_eq!(sessions.metadata["entries"].as_array().unwrap().len(), 1);
+
+    // fetch.unlock success + failure
+    let unlock_ok = client.run(
+        &ToolRequest::new("fetch.unlock")
+            .option("channel", "webvpn")
+            .option("timeout_secs", 60)
+            .option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(unlock_ok.status, STATUS_SUCCEEDED, "{:?}", unlock_ok.error);
+    assert_eq!(unlock_ok.metadata["ok"], true);
+    assert_eq!(unlock_ok.metadata["channel"], "webvpn");
+    assert_eq!(unlock_ok.metadata["no_config"], true);
+
+    let unlock_fail = client.run(
+        &ToolRequest::new("fetch.unlock").option("doi", "10.1000/not-entitled"),
+        RunOptions::default(),
+    );
+    assert_eq!(unlock_fail.status, STATUS_FAILED);
+    assert_eq!(unlock_fail.error.as_ref().unwrap().code, "not_entitled");
+
+    let unlock_empty = client.run(&ToolRequest::new("fetch.unlock"), RunOptions::default());
+    assert_eq!(unlock_empty.status, STATUS_FAILED);
+    assert_eq!(unlock_empty.error.as_ref().unwrap().code, "invalid_input");
+
+    // fetch.schools (modern top-level subcommand)
+    let schools_all = client.run(
+        &ToolRequest::new("fetch.schools").option("no_config", true),
+        RunOptions::default(),
+    );
+    assert_eq!(
+        schools_all.status, STATUS_SUCCEEDED,
+        "{:?}",
+        schools_all.error
+    );
+    assert_eq!(schools_all.metadata["count"], 3);
+    assert_eq!(schools_all.metadata["schools"][0]["source"], "top-level");
+    assert_eq!(schools_all.metadata["schools"][0]["no_config"], true);
+
+    let schools_filtered = client.run(
+        &ToolRequest::new("fetch.schools").option("query", "ezproxy"),
+        RunOptions::default(),
+    );
+    assert_eq!(schools_filtered.status, STATUS_SUCCEEDED);
+    assert_eq!(schools_filtered.metadata["count"], 1);
+    assert_eq!(
+        schools_filtered.metadata["schools"][0]["id"],
+        "ezproxy_generic"
+    );
+
+    // fetch.export_citations (file artifact + stdout content)
+    let cit_dir = temp.0.join("citations");
+    let exported_file = client.run(
+        &ToolRequest::new("fetch.export_citations")
+            .input_value("identifiers", vec!["10.1000/ok"])
+            .option("format", "ris")
+            .option("no_config", true)
+            .output_dir(&cit_dir),
+        RunOptions::default(),
+    );
+    assert_eq!(
+        exported_file.status, STATUS_SUCCEEDED,
+        "{:?}",
+        exported_file.error
+    );
+    assert_eq!(exported_file.metadata["format"], "ris");
+    let cit_artifact = exported_file.artifact("citations").unwrap();
+    assert_eq!(
+        cit_artifact.media_type,
+        "application/x-research-info-systems"
+    );
+    assert!(fs::read_to_string(&cit_artifact.path)
+        .unwrap()
+        .contains("DO  - 10.1000/ok"));
+
+    let exported_stdout = client.run(
+        &ToolRequest::new("fetch.export_citations")
+            .input_value("identifiers", vec!["10.1000/ok"])
+            .option("format", "bib"),
+        RunOptions::default(),
+    );
+    assert_eq!(
+        exported_stdout.status, STATUS_SUCCEEDED,
+        "{:?}",
+        exported_stdout.error
+    );
+    assert!(exported_stdout.artifacts.is_empty());
+    assert!(exported_stdout.metadata["content"]
+        .as_str()
+        .unwrap()
+        .contains("@article{fake2026"));
+
+    let bad_format = client.run(
+        &ToolRequest::new("fetch.export_citations")
+            .input_value("identifiers", vec!["10.1000/ok"])
+            .option("format", "yaml"),
+        RunOptions::default(),
+    );
+    assert_eq!(bad_format.status, STATUS_FAILED);
+    assert_eq!(bad_format.error.as_ref().unwrap().code, "invalid_input");
 }

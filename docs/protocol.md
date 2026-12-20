@@ -1,7 +1,7 @@
 # PaperForge SDK Protocol 0.1.0
 
-This document is the language-neutral contract implemented by `paperforge-sdk` 0.1.2.
-The SDK version (`0.1.2`) and the protocol version (`0.1.0`) are separate from each
+This document is the language-neutral contract implemented by `paperforge-sdk` 0.1.3.
+The SDK version (`0.1.3`) and the protocol version (`0.1.0`) are separate from each
 tool's version (`ocr`, `trans`, `fetch`).
 
 ## 1. Design goals
@@ -111,6 +111,7 @@ Standard roles:
 | `ocr_payload` | `blocks.raw.jsonl` for OCR bypass/PreParsedProvider |
 | `search_results_json` | Search results JSON written by the SDK |
 | `identifier_queue` | Search identifier queue file |
+| `citations` | Exported citation file (`.bib`, `.ris`, `.json`, `.enw`) from fetch |
 | `supplementary` | Supplementary files discovered by fetch |
 
 Tools may add tool-specific roles; consumers should not assume an exhaustive list.
@@ -133,7 +134,7 @@ Standard codes:
 `invalid_input`, `unsupported`, `not_installed`, `not_found`, `permission_denied`,
 `auth_missing`, `config_error`, `provider_error`, `rate_limited`, `timeout`,
 `network_error`, `verification_failed`, `not_entitled`, `manual_required`,
-`cancelled`, `internal`.
+`no_oa_version`, `blocked_by_host`, `cancelled`, `internal`.
 
 ## 3. Operations
 
@@ -280,30 +281,44 @@ JSON).
 
 ### 3.4 PaperForge-fetch
 
+The SDK lazily probes the installed `paperforge-fetch` CLI on demand (keeping
+`capabilities()` fast with `--version` only):
+- `paperforge-fetch fetch --help` is probed for `--cancel-stdin`. When advertised,
+  `fetch.fetch`, `fetch.batch`, `fetch.search`, `fetch.render_pdf`, and
+  `fetch.export_paperforge` pass `--cancel-stdin` and send `cancel\n` on stdin for
+  graceful shutdown (exit code `130` maps to `cancelled`). Older CLIs are terminated
+  directly.
+- `paperforge-fetch --help` is probed for `--no-config`. Every `fetch.*` operation
+  accepts an optional boolean `no_config` option; when `no_config: true` and the CLI
+  advertises `--no-config`, `--no-config` is passed before the subcommand to isolate
+  the run from host `~/.paperforge-fetch/config.env`.
+- `paperforge-fetch schools --help` is probed for top-level `schools --json`, falling
+  back cleanly to `config schools [query]` on older CLIs.
+
 #### `fetch.search`
 
-Invokes `paperforge-fetch search <query> --json`.
+Invokes `paperforge-fetch [--no-config] search <query> --json [--cancel-stdin]`.
 
 Input: `input.query` or option `query`.
 Options: `query`, `year_from`, `year_to`, `oa`, `journal`, `author`, `sources`, `sort`,
-`limit`, `out`.
+`limit`, `out`, `no_config`.
 Artifacts: `search_results_json` when `output_dir` is set; `identifier_queue` when `out`
 is set. Metadata contains `hits`, `total_estimated`, `elapsed_ms`, `source_stats`.
 
 #### `fetch.fetch`
 
-Invokes `paperforge-fetch fetch <identifiers> ... --jsonl`.
+Invokes `paperforge-fetch [--no-config] fetch <identifiers> ... [--cancel-stdin] --jsonl`.
 
 Input: `input.identifiers` array and/or `input.path` (`--input`).
 Output: optional `output_dir` (`--output-dir`).
 Options: `dry_run`, `browser`, `interactive`, `manual_timeout_secs`, `ensure_pdf`,
 `filename_template`, `report_dir`, `zotero_attach`, `collection`, `institution`,
-`use_daemon`, `daemon_addr`.
+`use_daemon`, `daemon_addr`, `no_config`.
 
- Each stdout JSON line emits a `fetch` progress event and is collected into
- `metadata.results`. Artifacts are extracted from result `artifact` and `format_info`
- (`source_pdf`/`source_document`, `generated_pdf`, `canonical_json`, `markdown`,
- `supplementary`).
+Each stdout JSON line emits a `fetch` progress event and is collected into
+`metadata.results`. Artifacts are extracted from result `artifact` and `format_info`
+(`source_pdf`/`source_document`, `generated_pdf`, `canonical_json`, `markdown`,
+`supplementary`).
 
 Result fields carried into `metadata.results` / error `details` include:
 `doi`, `pmid`, `pmcid`, `arxiv_id`, `input`, `status`, `message`, `source`,
@@ -335,18 +350,31 @@ When present, `manual_download.summary` is also exposed as `error.remediation`.
 `manual_download` is intentionally retained even for failed results so a host/agent can
 show the user the exact next step.
 
+#### `fetch.batch`
+
+Invokes `paperforge-fetch [--no-config] batch [<file>] [--resume <job_id>] [--job-id ...] [--name ...] [--output-dir ...] [--report-dir ...] [--browser] [--interactive] [--institution] [--ensure-pdf] [--use-daemon] [--daemon-addr ...] [--cancel-stdin] --jsonl`.
+
+Input: `input.path` (or `input.file` / `input.input`) and/or option `resume` (or `input.resume`).
+Output: optional `output_dir` (`--output-dir`).
+Options: `resume`, `job_id`, `name`, `report_dir`, `browser`, `interactive`,
+`institution`, `ensure_pdf`, `use_daemon`, `daemon_addr`, `no_config`.
+
+Streams per-paper `batch` progress events as stdout JSONL lines arrive, collects the
+same artifact roles as `fetch.fetch`, and applies the same `succeeded` / `partial` /
+`failed` status and error mapping.
+
 #### `fetch.render_pdf`
 
-Invokes `paperforge-fetch render-pdf <target> --json`.
-Input: `input.target` (DOI/path) or `input.path`; option `out`, `browser_pdf`.
+Invokes `paperforge-fetch [--no-config] render-pdf <target> --json [--cancel-stdin]`.
+Input: `input.target` (DOI/path) or `input.path`; options `out`, `browser_pdf`, `no_config`.
 If `output_dir` is provided and `out` is omitted, output is `<output_dir>/rendered.pdf`.
 Artifact: `generated_pdf`. Metadata is the fetch render JSON payload.
 
 #### `fetch.export_paperforge`
 
-Invokes `paperforge-fetch export-paperforge ... --json`.
+Invokes `paperforge-fetch [--no-config] export-paperforge ... [--cancel-stdin] --json`.
 Input: `identifiers`, `path`, or option/input `job_id`. Output: optional directory bundle.
-Options: `job_id`, `no_copy`, `no_md`, `browser_pdf`.
+Options: `job_id`, `no_copy`, `no_md`, `browser_pdf`, `no_config`.
 Artifacts: `paperforge_bundle`, `paperforge_manifest`, and per-item `source_document`,
 `source_pdf`/`generated_pdf`, `canonical_json`, `markdown`, `ocr_payload`,
 `supplementary`.
@@ -354,8 +382,62 @@ Status fails with `provider_error` if zero items were exported.
 
 #### `fetch.doctor`
 
-Invokes `paperforge-fetch doctor --json`. Metadata is the doctor report.
-`ok: false` returns `failed` with `config_error` and the report details.
+Invokes `paperforge-fetch [--no-config] doctor --json`.
+Options: `no_config`.
+Metadata is the doctor report (including `ok`, `data_dir_ok`, `ledger_ok`, and on
+supporting CLIs `browser_detected`, `browser_executable`, `widget_available`,
+`widget_path`). `ok: false` returns `failed` with `config_error` and the report details.
+
+#### `fetch.jobs`
+
+Invokes `paperforge-fetch [--no-config] jobs <action> [--job-id ...] [--use-daemon] [--daemon-addr ...] --json`.
+
+Input/Options:
+- `action` (default `"list"`): `list` | `status` | `pause` | `resume` | `cancel` | `retry-failed` (`retry_failed` alias accepted).
+- `job_id` (required for actions other than `list`).
+- `use_daemon`, `daemon_addr`, `no_config`.
+
+Metadata contains `action` plus either `jobs` and `count` (for `list`) or the job
+summary object fields (for single-job actions).
+
+#### `fetch.sessions`
+
+Invokes `paperforge-fetch [--no-config] sessions [--local] [--daemon-addr ...] --json`.
+
+Options: `local`, `daemon_addr`, `no_config`.
+Metadata is the session vault / institutional readiness report JSON object (never
+contains raw cookies or passwords).
+
+#### `fetch.unlock`
+
+Invokes `paperforge-fetch [--no-config] unlock [--action-id ...] [--doi ...] [--url ...] [--channel ...] [--timeout-secs ...] [--use-daemon] [--daemon-addr ...] --json`.
+
+Input/Options: at least one of `action_id`, `doi`, `url`, or `channel`; plus optional
+`timeout_secs`, `use_daemon`, `daemon_addr`, `no_config`.
+Metadata is the unlock result JSON object. Any fetched paper artifacts in `result` are
+collected into `artifacts`. If `ok: false`, returns `status: "failed"` with a mapped
+error (`manual_required` or the underlying fetch failure status).
+
+#### `fetch.schools`
+
+Invokes `paperforge-fetch [--no-config] schools [query] --json` (falling back to
+`paperforge-fetch [--no-config] config schools [query]` on older CLIs).
+
+Input/Options: optional `query`, `no_config`.
+Metadata contains `schools` (array of matching school preset objects), `count`, and
+optional `query`.
+
+#### `fetch.export_citations`
+
+Invokes `paperforge-fetch [--no-config] export-citations <identifiers...> [--input ...] [--job-id ...] [--format bib|ris|csl|enw] [--out ...]`.
+
+Input: `input.identifiers`, `input.path` (`--input`), and/or `job_id`.
+Output: optional `output_dir` (defaults `--out` to `<output_dir>/citations.<ext>` when
+option `out` is omitted).
+Options: `job_id`, `format` (`bib` | `ris` | `csl` | `enw`; aliases `bibtex`,
+`csl-json`, `endnote` accepted; default `bib`), `out`, `no_config`.
+Artifacts: `citations` when written to a file (`out` or `output_dir` set); otherwise
+the exported citation text is returned in `metadata.content`.
 
 ## 4. Events
 
@@ -390,8 +472,12 @@ Events are JSON objects (one per line in `event_file`):
   - `paperforge-ocr parse` receives `cancel\n` via stdin (`--cancel-stdin`) when the
     installed CLI advertises `--cancel-stdin`, with the same 3 s grace period; older
     CLIs are terminated directly.
-  - Exit code `130` maps to `cancelled` across `ocr` and `trans` operations.
-  - Other tools are terminated directly.
+  - `paperforge-fetch` (`fetch.fetch`, `fetch.batch`, `fetch.search`,
+    `fetch.render_pdf`, `fetch.export_paperforge`) receives `cancel\n` via stdin
+    (`--cancel-stdin`) when the installed CLI advertises `--cancel-stdin`, with the
+    same 3 s grace period before termination; older CLIs are terminated directly.
+  - Exit code `130` maps to `cancelled` across `ocr`, `trans`, and `fetch` operations.
+  - Other operations are terminated directly.
 - `RunOptions.timeout`: overall process timeout; maps to `error.code = "timeout"`,
   `retryable = true`.
 - Final status for cancellation is `cancelled`, `error.code = "cancelled"`.
@@ -412,6 +498,20 @@ The SDK never stores credentials and does not impose a global config file:
   written to event files, `argv` (on supporting CLIs), or result metadata by the SDK.
 
 ## 7. Versioning, compatibility, and migration
+
+### Release `0.1.3` (additive, protocol `0.1.0` unchanged)
+
+- **Expanded `fetch` operations**: added `fetch.batch`, `fetch.jobs`, `fetch.sessions`,
+  `fetch.unlock`, `fetch.schools` (with fallback to `config schools`), and
+  `fetch.export_citations` (with new artifact role `citations`).
+- **Graceful cancellation & config isolation for `fetch`**: lazily probes
+  `fetch --help` for `--cancel-stdin` (exit code `130` maps to `cancelled` on
+  `fetch.fetch`, `fetch.batch`, `fetch.search`, `fetch.render_pdf`, and
+  `fetch.export_paperforge`) and root `--help` for `--no-config` (opt-in `no_config`
+  boolean option on all `fetch.*` operations).
+- **Protocol docs consistency**: added `no_oa_version` and `blocked_by_host` to
+  Section 2.4 standard error codes and documented `paperforge-fetch --cancel-stdin` in
+  Section 5.
 
 ### Migration from `0.1.1` to `0.1.2`
 

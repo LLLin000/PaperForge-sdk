@@ -4,8 +4,11 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use super::{probe_tool, process_failure, Adapter};
+use super::{probe_help_text, probe_tool, process_failure, Adapter};
 use crate::artifacts::{absolute_path, artifact_for_dir, artifact_for_existing, artifact_for_file};
 use crate::context::RunContext;
 use crate::error::SdkError;
@@ -22,9 +25,15 @@ use crate::process::{run_capture, run_process, ProcessOutput, ToolCommand};
 const FETCH_OPERATIONS: &[&str] = &[
     "fetch.search",
     "fetch.fetch",
+    "fetch.batch",
     "fetch.render_pdf",
     "fetch.export_paperforge",
     "fetch.doctor",
+    "fetch.jobs",
+    "fetch.sessions",
+    "fetch.unlock",
+    "fetch.schools",
+    "fetch.export_citations",
 ];
 const FETCH_SEARCH_OPTIONS: &[&str] = &[
     "query",
@@ -37,6 +46,7 @@ const FETCH_SEARCH_OPTIONS: &[&str] = &[
     "sort",
     "limit",
     "out",
+    "no_config",
 ];
 const FETCH_FETCH_OPTIONS: &[&str] = &[
     "dry_run",
@@ -51,9 +61,38 @@ const FETCH_FETCH_OPTIONS: &[&str] = &[
     "institution",
     "use_daemon",
     "daemon_addr",
+    "no_config",
 ];
-const FETCH_RENDER_OPTIONS: &[&str] = &["out", "browser_pdf"];
-const FETCH_EXPORT_OPTIONS: &[&str] = &["job_id", "no_copy", "no_md", "browser_pdf"];
+const FETCH_BATCH_OPTIONS: &[&str] = &[
+    "resume",
+    "job_id",
+    "name",
+    "report_dir",
+    "browser",
+    "interactive",
+    "institution",
+    "ensure_pdf",
+    "use_daemon",
+    "daemon_addr",
+    "no_config",
+];
+const FETCH_RENDER_OPTIONS: &[&str] = &["out", "browser_pdf", "no_config"];
+const FETCH_EXPORT_OPTIONS: &[&str] = &["job_id", "no_copy", "no_md", "browser_pdf", "no_config"];
+const FETCH_DOCTOR_OPTIONS: &[&str] = &["no_config"];
+const FETCH_JOBS_OPTIONS: &[&str] = &["action", "job_id", "use_daemon", "daemon_addr", "no_config"];
+const FETCH_SESSIONS_OPTIONS: &[&str] = &["local", "daemon_addr", "no_config"];
+const FETCH_UNLOCK_OPTIONS: &[&str] = &[
+    "action_id",
+    "doi",
+    "url",
+    "channel",
+    "timeout_secs",
+    "use_daemon",
+    "daemon_addr",
+    "no_config",
+];
+const FETCH_SCHOOLS_OPTIONS: &[&str] = &["query", "no_config"];
+const FETCH_EXPORT_CITATIONS_OPTIONS: &[&str] = &["job_id", "format", "out", "no_config"];
 
 const SUCCESS_STATUSES: &[&str] = &[
     "FOUND_LOCAL",
@@ -65,11 +104,58 @@ const SUCCESS_STATUSES: &[&str] = &[
 
 pub(crate) struct FetchAdapter {
     command: ToolCommand,
+    cancel_stdin_supported: OnceLock<bool>,
+    no_config_supported: OnceLock<bool>,
+    schools_subcommand_supported: OnceLock<bool>,
 }
 
 impl FetchAdapter {
     pub(crate) fn new(command: ToolCommand) -> Self {
-        Self { command }
+        Self {
+            command,
+            cancel_stdin_supported: OnceLock::new(),
+            no_config_supported: OnceLock::new(),
+            schools_subcommand_supported: OnceLock::new(),
+        }
+    }
+
+    fn supports_cancel_stdin(&self) -> bool {
+        *self
+            .cancel_stdin_supported
+            .get_or_init(|| probe_help_text(&self.command, "fetch").contains("--cancel-stdin"))
+    }
+
+    fn supports_no_config(&self) -> bool {
+        *self
+            .no_config_supported
+            .get_or_init(|| probe_root_help_text(&self.command).contains("--no-config"))
+    }
+
+    fn supports_schools_subcommand(&self) -> bool {
+        *self.schools_subcommand_supported.get_or_init(|| {
+            let mut process = self.command.command();
+            process.arg("schools").arg("--help");
+            match run_capture(&mut process, None, Some(Duration::from_secs(5)), &[]) {
+                Ok((output, stdout)) => {
+                    output.returncode == Some(0)
+                        && format!("{stdout}\n{}", output.stderr)
+                            .to_ascii_lowercase()
+                            .contains("--json")
+                }
+                Err(_) => false,
+            }
+        })
+    }
+
+    fn build_command(
+        &self,
+        options: &Map<String, Value>,
+    ) -> Result<std::process::Command, SdkError> {
+        let mut command = self.command.command();
+        if opt_bool(options, "no_config")?.unwrap_or(false) && self.supports_no_config() {
+            command.arg("--no-config");
+        }
+        Ok(command)
     }
 
     fn run_search(
@@ -94,8 +180,12 @@ impl FetchAdapter {
         started.insert("query".to_string(), Value::String(query.clone()));
         ctx.emit("search", EVENT_STATE_STARTED, started);
 
-        let mut command = self.command.command();
+        let supports_cancel_stdin = self.supports_cancel_stdin();
+        let mut command = self.build_command(&request.options)?;
         command.arg("search").arg(&query).arg("--json");
+        if supports_cancel_stdin {
+            command.arg("--cancel-stdin");
+        }
         if let Some(year) = opt_i64(&request.options, "year_from")? {
             command.arg("--year-from").arg(year.to_string());
         }
@@ -125,7 +215,13 @@ impl FetchAdapter {
             command.arg("--out").arg(path);
         }
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_with_cancel_stdin(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            supports_cancel_stdin,
+            &[],
+        )?;
         check_process("fetch.search", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
             SdkError::internal(format!("fetch.search returned invalid JSON: {error}"))
@@ -214,7 +310,8 @@ impl FetchAdapter {
         started.insert("dry_run".to_string(), Value::Bool(dry_run));
         ctx.emit("fetch", EVENT_STATE_STARTED, started);
 
-        let mut command = self.command.command();
+        let supports_cancel_stdin = self.supports_cancel_stdin();
+        let mut command = self.build_command(&request.options)?;
         command.arg("fetch");
         for identifier in &identifiers {
             command.arg(identifier);
@@ -262,6 +359,9 @@ impl FetchAdapter {
         if let Some(addr) = opt_string(&request.options, "daemon_addr")? {
             command.arg("--daemon-addr").arg(addr);
         }
+        if supports_cancel_stdin {
+            command.arg("--cancel-stdin");
+        }
         command.arg("--jsonl");
 
         let mut results: Vec<Value> = Vec::new();
@@ -294,7 +394,14 @@ impl FetchAdapter {
                     Err(_) => parse_warnings.push(format!("unparsed fetch output line: {trimmed}")),
                 }
             };
-            run_process(&mut command, cancel, timeout, false, &[], &mut on_line)?
+            run_process(
+                &mut command,
+                cancel,
+                timeout,
+                supports_cancel_stdin,
+                &[],
+                &mut on_line,
+            )?
         };
         check_process("fetch.fetch", output)?;
 
@@ -310,94 +417,164 @@ impl FetchAdapter {
             return Ok(ctx.finish_ok(Vec::new(), Map::new(), parse_warnings, metadata));
         }
 
-        let mut artifacts: Vec<Artifact> = Vec::new();
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        let mut warnings = parse_warnings;
-        let mut success_count = 0usize;
-        let mut failed_statuses: Vec<String> = Vec::new();
+        finalize_paper_results(ctx, "fetch", request, results, parse_warnings, Map::new())
+    }
 
-        for result in &results {
-            let status = result
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            let success = SUCCESS_STATUSES.contains(&status.as_str());
-            if success {
-                success_count += 1;
-            } else {
-                failed_statuses.push(status.clone());
-                let label = fetch_label(result);
-                let message = result.get("message").and_then(Value::as_str).unwrap_or("");
-                warnings.push(format!(
-                    "{label}: {status}{}{}",
-                    if message.is_empty() { "" } else { " — " },
-                    message
-                ));
-            }
-            push_fetch_result_artifacts(result, &mut artifacts, &mut seen)?;
+    fn run_batch(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, FETCH_BATCH_OPTIONS, "fetch.batch")?;
+        let input_file = input_path(&request.input, &["path", "file", "input"])?;
+        let resume = match opt_string(&request.options, "resume")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => input_string(&request.input, "resume")?.filter(|value| !value.trim().is_empty()),
+        };
+        if input_file.is_none() && resume.is_none() {
+            return Err(SdkError::invalid(
+                "fetch.batch requires input.path or option `resume`",
+            ));
         }
+        if let Some(path) = input_file.as_deref() {
+            if !path.is_file() {
+                return Err(SdkError::not_found(format!(
+                    "input file not found: {}",
+                    path.display()
+                )));
+            }
+        }
+        let job_id = opt_string(&request.options, "job_id")?;
+        let name = opt_string(&request.options, "name")?;
+        let report_dir = opt_string(&request.options, "report_dir")?;
 
-        let total = results.len();
-        let failed_count = total.saturating_sub(success_count);
-        let mut metadata = Map::new();
-        metadata.insert("results".to_string(), Value::Array(results.clone()));
-        metadata.insert("total".to_string(), Value::from(total as u64));
-        metadata.insert("succeeded".to_string(), Value::from(success_count as u64));
-        metadata.insert("failed".to_string(), Value::from(failed_count as u64));
-        if let Some(output_dir) = request.output_dir.as_deref() {
-            metadata.insert(
-                "output_dir".to_string(),
-                Value::String(output_dir.to_string_lossy().into_owned()),
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("fetch.batch".to_string()),
+        );
+        if let Some(path) = input_file.as_deref() {
+            started.insert(
+                "file".to_string(),
+                Value::String(path.to_string_lossy().into_owned()),
             );
         }
-
-        let mut done = Map::new();
-        done.insert("total".to_string(), Value::from(total as u64));
-        done.insert("succeeded".to_string(), Value::from(success_count as u64));
-        done.insert("failed".to_string(), Value::from(failed_count as u64));
-
-        if total == 0 {
-            let error = ErrorInfo::new("provider_error", "paperforge-fetch returned no results")
-                .with_stage("fetch");
-            ctx.emit("fetch", EVENT_STATE_FAILED, done);
-            return Ok(ctx.finish(
-                STATUS_FAILED,
-                artifacts,
-                Map::new(),
-                warnings,
-                Some(error),
-                metadata,
-            ));
+        if let Some(resume_id) = resume.as_deref() {
+            started.insert("resume".to_string(), Value::String(resume_id.to_string()));
         }
-        if success_count == total {
-            ctx.emit("fetch", EVENT_STATE_DONE, done);
-            return Ok(ctx.finish_ok(artifacts, Map::new(), warnings, metadata));
+        if let Some(job) = job_id.as_deref() {
+            started.insert("job_id".to_string(), Value::String(job.to_string()));
         }
-        if success_count > 0 {
-            ctx.emit("fetch", EVENT_STATE_DONE, done);
-            return Ok(ctx.finish(
-                STATUS_PARTIAL,
-                artifacts,
-                Map::new(),
-                warnings,
-                None,
-                metadata,
-            ));
-        }
+        ctx.emit("batch", EVENT_STATE_STARTED, started);
 
-        let first = &results[0];
-        let status = failed_statuses.first().map(String::as_str).unwrap_or("");
-        let error = fetch_failure_error(first, status);
-        ctx.emit("fetch", EVENT_STATE_FAILED, done);
-        Ok(ctx.finish(
-            STATUS_FAILED,
-            artifacts,
-            Map::new(),
-            warnings,
-            Some(error),
-            metadata,
-        ))
+        let supports_cancel_stdin = self.supports_cancel_stdin();
+        let mut command = self.build_command(&request.options)?;
+        command.arg("batch");
+        if let Some(path) = input_file.as_deref() {
+            command.arg(path);
+        }
+        if let Some(resume_id) = resume.as_deref() {
+            command.arg("--resume").arg(resume_id);
+        }
+        if let Some(job) = job_id.as_deref() {
+            command.arg("--job-id").arg(job);
+        }
+        if let Some(batch_name) = name.as_deref() {
+            command.arg("--name").arg(batch_name);
+        }
+        if let Some(output_dir) = request.output_dir.as_deref() {
+            fs::create_dir_all(output_dir)?;
+            command.arg("--output-dir").arg(output_dir);
+        }
+        if let Some(rdir) = report_dir.as_deref() {
+            command.arg("--report-dir").arg(rdir);
+        }
+        if opt_bool(&request.options, "browser")?.unwrap_or(false) {
+            command.arg("--browser");
+        }
+        if opt_bool(&request.options, "interactive")?.unwrap_or(false) {
+            command.arg("--interactive");
+        }
+        if opt_bool(&request.options, "institution")?.unwrap_or(false) {
+            command.arg("--institution");
+        }
+        if opt_bool(&request.options, "ensure_pdf")?.unwrap_or(false) {
+            command.arg("--ensure-pdf");
+        }
+        if opt_bool(&request.options, "use_daemon")?.unwrap_or(false) {
+            command.arg("--use-daemon");
+        }
+        if let Some(addr) = opt_string(&request.options, "daemon_addr")? {
+            command.arg("--daemon-addr").arg(addr);
+        }
+        if supports_cancel_stdin {
+            command.arg("--cancel-stdin");
+        }
+        command.arg("--jsonl");
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut parse_warnings: Vec<String> = Vec::new();
+        let cancel = ctx.cancel.clone();
+        let timeout = ctx.timeout;
+        let output = {
+            let emitter = &mut ctx.emitter;
+            let mut on_line = |line: &str| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(value) => {
+                        let mut payload = Map::new();
+                        payload.insert("index".to_string(), Value::from(results.len() as u64 + 1));
+                        if let Some(object) = value.as_object() {
+                            for key in [
+                                "doi", "pmid", "pmcid", "arxiv_id", "input", "status", "message",
+                            ] {
+                                if let Some(item) = object.get(key) {
+                                    payload.insert(key.to_string(), item.clone());
+                                }
+                            }
+                        }
+                        results.push(value);
+                        emitter.emit("batch", EVENT_STATE_PROGRESS, payload);
+                    }
+                    Err(_) => parse_warnings.push(format!("unparsed batch output line: {trimmed}")),
+                }
+            };
+            run_process(
+                &mut command,
+                cancel,
+                timeout,
+                supports_cancel_stdin,
+                &[],
+                &mut on_line,
+            )?
+        };
+        check_process("fetch.batch", output)?;
+
+        let mut extra_metadata = Map::new();
+        if let Some(job) = job_id {
+            extra_metadata.insert("job_id".to_string(), Value::String(job));
+        }
+        if let Some(resume_id) = resume {
+            extra_metadata.insert("resume".to_string(), Value::String(resume_id));
+        }
+        if let Some(batch_name) = name {
+            extra_metadata.insert("name".to_string(), Value::String(batch_name));
+        }
+        if let Some(rdir) = report_dir {
+            extra_metadata.insert("report_dir".to_string(), Value::String(rdir));
+        }
+        finalize_paper_results(
+            ctx,
+            "batch",
+            request,
+            results,
+            parse_warnings,
+            extra_metadata,
+        )
     }
 
     fn run_render_pdf(
@@ -429,15 +606,25 @@ impl FetchAdapter {
         started.insert("target".to_string(), Value::String(target.clone()));
         ctx.emit("render_pdf", EVENT_STATE_STARTED, started);
 
-        let mut command = self.command.command();
+        let supports_cancel_stdin = self.supports_cancel_stdin();
+        let mut command = self.build_command(&request.options)?;
         command.arg("render-pdf").arg(&target).arg("--json");
+        if supports_cancel_stdin {
+            command.arg("--cancel-stdin");
+        }
         if let Some(path) = out_path.as_deref() {
             command.arg("--out").arg(path);
         }
         if opt_bool(&request.options, "browser_pdf")?.unwrap_or(false) {
             command.arg("--browser-pdf");
         }
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_with_cancel_stdin(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            supports_cancel_stdin,
+            &[],
+        )?;
         check_process("fetch.render_pdf", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
             SdkError::internal(format!("fetch.render_pdf returned invalid JSON: {error}"))
@@ -497,7 +684,8 @@ impl FetchAdapter {
         );
         ctx.emit("export", EVENT_STATE_STARTED, started);
 
-        let mut command = self.command.command();
+        let supports_cancel_stdin = self.supports_cancel_stdin();
+        let mut command = self.build_command(&request.options)?;
         command.arg("export-paperforge");
         for identifier in &identifiers {
             command.arg(identifier);
@@ -521,9 +709,18 @@ impl FetchAdapter {
         if opt_bool(&request.options, "browser_pdf")?.unwrap_or(false) {
             command.arg("--browser-pdf");
         }
+        if supports_cancel_stdin {
+            command.arg("--cancel-stdin");
+        }
         command.arg("--json");
 
-        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        let (output, stdout) = run_capture_with_cancel_stdin(
+            &mut command,
+            ctx.cancel.clone(),
+            ctx.timeout,
+            supports_cancel_stdin,
+            &[],
+        )?;
         check_process("fetch.export_paperforge", output)?;
         let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
             SdkError::internal(format!(
@@ -621,7 +818,7 @@ impl FetchAdapter {
         request: &ToolRequest,
         ctx: &mut RunContext<'_>,
     ) -> Result<RunResult, SdkError> {
-        reject_unknown(&request.options, &[], "fetch.doctor")?;
+        reject_unknown(&request.options, FETCH_DOCTOR_OPTIONS, "fetch.doctor")?;
         ctx.check_cancelled()?;
         let mut started = Map::new();
         started.insert(
@@ -629,10 +826,10 @@ impl FetchAdapter {
             Value::String("fetch.doctor".to_string()),
         );
         ctx.emit("doctor", EVENT_STATE_STARTED, started);
-        let mut command = self.command.command();
+        let mut command = self.build_command(&request.options)?;
         command.arg("doctor").arg("--json");
         let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
-        if output.cancelled {
+        if output.cancelled || output.returncode == Some(130) {
             return Err(SdkError::Cancelled("fetch.doctor cancelled".to_string()));
         }
         if output.timed_out {
@@ -685,6 +882,491 @@ impl FetchAdapter {
             ))
         }
     }
+
+    fn run_jobs(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, FETCH_JOBS_OPTIONS, "fetch.jobs")?;
+        let raw_action = match opt_string(&request.options, "action")? {
+            Some(value) if !value.trim().is_empty() => value,
+            _ => input_string(&request.input, "action")?
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "list".to_string()),
+        };
+        let action = match raw_action.trim().to_ascii_lowercase().as_str() {
+            "list" => "list",
+            "status" => "status",
+            "pause" => "pause",
+            "resume" => "resume",
+            "cancel" => "cancel",
+            "retry-failed" | "retry_failed" => "retry-failed",
+            other => {
+                return Err(SdkError::invalid(format!(
+                    "unknown fetch.jobs action `{other}` (expected list, status, pause, resume, cancel, retry-failed)"
+                )));
+            }
+        };
+        let job_id = match opt_string(&request.options, "job_id")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => input_string(&request.input, "job_id")?.filter(|value| !value.trim().is_empty()),
+        };
+        if action != "list" && job_id.is_none() {
+            return Err(SdkError::invalid(format!(
+                "fetch.jobs `{action}` requires job_id"
+            )));
+        }
+
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("fetch.jobs".to_string()),
+        );
+        started.insert("action".to_string(), Value::String(action.to_string()));
+        if let Some(job) = job_id.as_deref() {
+            started.insert("job_id".to_string(), Value::String(job.to_string()));
+        }
+        ctx.emit("jobs", EVENT_STATE_STARTED, started);
+
+        let mut command = self.build_command(&request.options)?;
+        command.arg("jobs").arg(action);
+        if let Some(job) = job_id.as_deref() {
+            command.arg("--job-id").arg(job);
+        }
+        if opt_bool(&request.options, "use_daemon")?.unwrap_or(false) {
+            command.arg("--use-daemon");
+        }
+        if let Some(addr) = opt_string(&request.options, "daemon_addr")? {
+            command.arg("--daemon-addr").arg(addr);
+        }
+        command.arg("--json");
+
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        check_process("fetch.jobs", output)?;
+        let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
+            SdkError::internal(format!("fetch.jobs returned invalid JSON: {error}"))
+        })?;
+
+        let mut metadata = Map::new();
+        metadata.insert("action".to_string(), Value::String(action.to_string()));
+        let mut done = Map::new();
+        done.insert("action".to_string(), Value::String(action.to_string()));
+        match payload {
+            Value::Array(items) => {
+                let count = items.len() as u64;
+                metadata.insert("jobs".to_string(), Value::Array(items));
+                metadata.insert("count".to_string(), Value::from(count));
+                done.insert("count".to_string(), Value::from(count));
+            }
+            Value::Object(obj) => {
+                for (key, value) in obj {
+                    metadata.insert(key, value);
+                }
+                if let Some(jobs) = metadata.get("jobs").and_then(Value::as_array) {
+                    let count = jobs.len() as u64;
+                    metadata
+                        .entry("count".to_string())
+                        .or_insert_with(|| Value::from(count));
+                    done.insert("count".to_string(), Value::from(count));
+                }
+                if let Some(job) = metadata.get("job_id") {
+                    done.insert("job_id".to_string(), job.clone());
+                }
+                if let Some(state) = metadata.get("state") {
+                    done.insert("state".to_string(), state.clone());
+                }
+            }
+            _ => {
+                return Err(SdkError::internal(
+                    "fetch.jobs response must be a JSON object or array",
+                ));
+            }
+        }
+        ctx.emit("jobs", EVENT_STATE_DONE, done);
+        Ok(ctx.finish_ok(Vec::new(), Map::new(), Vec::new(), metadata))
+    }
+
+    fn run_sessions(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, FETCH_SESSIONS_OPTIONS, "fetch.sessions")?;
+        let local = opt_bool(&request.options, "local")?.unwrap_or(false);
+
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("fetch.sessions".to_string()),
+        );
+        started.insert("local".to_string(), Value::Bool(local));
+        ctx.emit("sessions", EVENT_STATE_STARTED, started);
+
+        let mut command = self.build_command(&request.options)?;
+        command.arg("sessions");
+        if local {
+            command.arg("--local");
+        }
+        if let Some(addr) = opt_string(&request.options, "daemon_addr")? {
+            command.arg("--daemon-addr").arg(addr);
+        }
+        command.arg("--json");
+
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        check_process("fetch.sessions", output)?;
+        let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
+            SdkError::internal(format!("fetch.sessions returned invalid JSON: {error}"))
+        })?;
+        let payload_obj = payload
+            .as_object()
+            .ok_or_else(|| SdkError::internal("fetch.sessions response must be a JSON object"))?
+            .clone();
+
+        let mut done = Map::new();
+        done.insert("local".to_string(), Value::Bool(local));
+        if let Some(entries) = payload_obj.get("entries").and_then(Value::as_array) {
+            done.insert("entries".to_string(), Value::from(entries.len() as u64));
+        }
+        ctx.emit("sessions", EVENT_STATE_DONE, done);
+        Ok(ctx.finish_ok(Vec::new(), Map::new(), Vec::new(), payload_obj))
+    }
+
+    fn run_unlock(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, FETCH_UNLOCK_OPTIONS, "fetch.unlock")?;
+        let action_id = match opt_string(&request.options, "action_id")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => {
+                input_string(&request.input, "action_id")?.filter(|value| !value.trim().is_empty())
+            }
+        };
+        let doi = match opt_string(&request.options, "doi")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => input_string(&request.input, "doi")?.filter(|value| !value.trim().is_empty()),
+        };
+        let url = match opt_string(&request.options, "url")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => input_string(&request.input, "url")?.filter(|value| !value.trim().is_empty()),
+        };
+        let channel = match opt_string(&request.options, "channel")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => input_string(&request.input, "channel")?.filter(|value| !value.trim().is_empty()),
+        };
+        if action_id.is_none() && doi.is_none() && url.is_none() && channel.is_none() {
+            return Err(SdkError::invalid(
+                "fetch.unlock requires at least one of action_id, doi, url, or channel",
+            ));
+        }
+
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("fetch.unlock".to_string()),
+        );
+        if let Some(id) = action_id.as_deref() {
+            started.insert("action_id".to_string(), Value::String(id.to_string()));
+        }
+        if let Some(d) = doi.as_deref() {
+            started.insert("doi".to_string(), Value::String(d.to_string()));
+        }
+        if let Some(ch) = channel.as_deref() {
+            started.insert("channel".to_string(), Value::String(ch.to_string()));
+        }
+        ctx.emit("unlock", EVENT_STATE_STARTED, started);
+
+        let mut command = self.build_command(&request.options)?;
+        command.arg("unlock");
+        if let Some(id) = action_id.as_deref() {
+            command.arg("--action-id").arg(id);
+        }
+        if let Some(d) = doi.as_deref() {
+            command.arg("--doi").arg(d);
+        }
+        if let Some(target_url) = url.as_deref() {
+            command.arg("--url").arg(target_url);
+        }
+        if let Some(ch) = channel.as_deref() {
+            command.arg("--channel").arg(ch);
+        }
+        if let Some(secs) = opt_u64(&request.options, "timeout_secs")? {
+            command.arg("--timeout-secs").arg(secs.to_string());
+        }
+        if opt_bool(&request.options, "use_daemon")?.unwrap_or(false) {
+            command.arg("--use-daemon");
+        }
+        if let Some(addr) = opt_string(&request.options, "daemon_addr")? {
+            command.arg("--daemon-addr").arg(addr);
+        }
+        command.arg("--json");
+
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        check_process("fetch.unlock", output)?;
+        let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
+            SdkError::internal(format!("fetch.unlock returned invalid JSON: {error}"))
+        })?;
+        let payload_obj = payload
+            .as_object()
+            .ok_or_else(|| SdkError::internal("fetch.unlock response must be a JSON object"))?
+            .clone();
+
+        let mut artifacts = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(result_val) = payload_obj.get("result") {
+            push_fetch_result_artifacts(result_val, &mut artifacts, &mut seen)?;
+        }
+
+        let ok = payload_obj
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut done = Map::new();
+        done.insert("ok".to_string(), Value::Bool(ok));
+        if let Some(ch) = payload_obj.get("channel") {
+            done.insert("channel".to_string(), ch.clone());
+        }
+        if ok {
+            ctx.emit("unlock", EVENT_STATE_DONE, done);
+            Ok(ctx.finish_ok(artifacts, Map::new(), Vec::new(), payload_obj))
+        } else {
+            let error = if let Some(result_val) = payload_obj.get("result") {
+                let status = result_val
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let mut err = fetch_failure_error(result_val, &status);
+                err.stage = Some("unlock".to_string());
+                err
+            } else {
+                let msg = payload_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("manual unlock did not complete")
+                    .to_string();
+                ErrorInfo::new("manual_required", msg)
+                    .with_stage("unlock")
+                    .with_details(payload_obj.clone())
+            };
+            ctx.emit("unlock", EVENT_STATE_FAILED, done);
+            Ok(ctx.finish(
+                STATUS_FAILED,
+                artifacts,
+                Map::new(),
+                Vec::new(),
+                Some(error),
+                payload_obj,
+            ))
+        }
+    }
+
+    fn run_schools(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(&request.options, FETCH_SCHOOLS_OPTIONS, "fetch.schools")?;
+        let query = match opt_string(&request.options, "query")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => input_string(&request.input, "query")?.filter(|value| !value.trim().is_empty()),
+        };
+
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("fetch.schools".to_string()),
+        );
+        if let Some(q) = query.as_deref() {
+            started.insert("query".to_string(), Value::String(q.to_string()));
+        }
+        ctx.emit("schools", EVENT_STATE_STARTED, started);
+
+        let mut command = self.build_command(&request.options)?;
+        if self.supports_schools_subcommand() {
+            command.arg("schools");
+            if let Some(q) = query.as_deref() {
+                command.arg(q);
+            }
+            command.arg("--json");
+        } else {
+            command.arg("config").arg("schools");
+            if let Some(q) = query.as_deref() {
+                command.arg(q);
+            }
+        }
+
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        check_process("fetch.schools", output)?;
+        let payload: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
+            SdkError::internal(format!("fetch.schools returned invalid JSON: {error}"))
+        })?;
+
+        let mut metadata = Map::new();
+        let count: Option<u64>;
+        match payload {
+            Value::Array(items) => {
+                count = Some(items.len() as u64);
+                metadata.insert("schools".to_string(), Value::Array(items));
+                metadata.insert("count".to_string(), Value::from(count.unwrap()));
+            }
+            Value::Object(obj) => {
+                for (key, value) in obj {
+                    metadata.insert(key, value);
+                }
+                if !metadata.contains_key("schools") {
+                    if let Some(presets) = metadata.get("presets").cloned() {
+                        metadata.insert("schools".to_string(), presets);
+                    }
+                }
+                count = metadata.get("count").and_then(Value::as_u64).or_else(|| {
+                    metadata
+                        .get("schools")
+                        .and_then(Value::as_array)
+                        .map(|items| items.len() as u64)
+                });
+                if let Some(n) = count {
+                    metadata
+                        .entry("count".to_string())
+                        .or_insert_with(|| Value::from(n));
+                }
+            }
+            _ => {
+                return Err(SdkError::internal(
+                    "fetch.schools response must be a JSON array or object",
+                ));
+            }
+        }
+        if let Some(q) = query.as_deref() {
+            metadata
+                .entry("query".to_string())
+                .or_insert_with(|| Value::String(q.to_string()));
+        }
+
+        let mut done = Map::new();
+        if let Some(n) = count {
+            done.insert("count".to_string(), Value::from(n));
+        }
+        if let Some(q) = query {
+            done.insert("query".to_string(), Value::String(q));
+        }
+        ctx.emit("schools", EVENT_STATE_DONE, done);
+        Ok(ctx.finish_ok(Vec::new(), Map::new(), Vec::new(), metadata))
+    }
+
+    fn run_export_citations(
+        &self,
+        request: &ToolRequest,
+        ctx: &mut RunContext<'_>,
+    ) -> Result<RunResult, SdkError> {
+        reject_unknown(
+            &request.options,
+            FETCH_EXPORT_CITATIONS_OPTIONS,
+            "fetch.export_citations",
+        )?;
+        let identifiers = input_string_list(&request.input, "identifiers")?.unwrap_or_default();
+        let input_file = input_path(&request.input, &["path", "input"])?;
+        if let Some(path) = input_file.as_deref() {
+            if !path.is_file() {
+                return Err(SdkError::not_found(format!(
+                    "input file not found: {}",
+                    path.display()
+                )));
+            }
+        }
+        let job_id = match opt_string(&request.options, "job_id")? {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => input_string(&request.input, "job_id")?.filter(|value| !value.trim().is_empty()),
+        };
+        if identifiers.is_empty() && input_file.is_none() && job_id.is_none() {
+            return Err(SdkError::invalid(
+                "fetch.export_citations requires identifiers, input.path, or job_id",
+            ));
+        }
+
+        let raw_format =
+            opt_string(&request.options, "format")?.unwrap_or_else(|| "bib".to_string());
+        let (cli_format, extension, media_type) = normalize_citation_format(&raw_format)?;
+
+        let mut out_path = opt_string(&request.options, "out")?.map(PathBuf::from);
+        if out_path.is_none() {
+            if let Some(output_dir) = request.output_dir.as_deref() {
+                fs::create_dir_all(output_dir)?;
+                out_path = Some(output_dir.join(format!("citations.{extension}")));
+            }
+        }
+        if let Some(path) = out_path.as_deref() {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+        }
+
+        ctx.check_cancelled()?;
+        let mut started = Map::new();
+        started.insert(
+            "operation".to_string(),
+            Value::String("fetch.export_citations".to_string()),
+        );
+        started.insert("format".to_string(), Value::String(cli_format.to_string()));
+        ctx.emit("export_citations", EVENT_STATE_STARTED, started);
+
+        let mut command = self.build_command(&request.options)?;
+        command.arg("export-citations");
+        for identifier in &identifiers {
+            command.arg(identifier);
+        }
+        if let Some(path) = input_file.as_deref() {
+            command.arg("--input").arg(path);
+        }
+        if let Some(job) = job_id.as_deref() {
+            command.arg("--job-id").arg(job);
+        }
+        command.arg("--format").arg(cli_format);
+        if let Some(path) = out_path.as_deref() {
+            command.arg("--out").arg(path);
+        }
+
+        let (output, stdout) = run_capture(&mut command, ctx.cancel.clone(), ctx.timeout, &[])?;
+        check_process("fetch.export_citations", output)?;
+
+        let mut artifacts = Vec::new();
+        let mut metadata = Map::new();
+        metadata.insert("format".to_string(), Value::String(cli_format.to_string()));
+        let mut done = Map::new();
+        done.insert("format".to_string(), Value::String(cli_format.to_string()));
+
+        if let Some(path) = out_path.as_deref() {
+            if !path.is_file() {
+                return Err(SdkError::internal(format!(
+                    "fetch.export_citations reported missing output: {}",
+                    path.display()
+                )));
+            }
+            let mut art_meta = Map::new();
+            art_meta.insert("format".to_string(), Value::String(cli_format.to_string()));
+            let artifact = artifact_for_file("citations", path, media_type, art_meta)?;
+            let abs = artifact.path.to_string_lossy().into_owned();
+            metadata.insert("path".to_string(), Value::String(abs.clone()));
+            done.insert("path".to_string(), Value::String(abs));
+            artifacts.push(artifact);
+        } else {
+            let bytes = stdout.len() as u64;
+            metadata.insert("content".to_string(), Value::String(stdout));
+            done.insert("bytes".to_string(), Value::from(bytes));
+        }
+
+        ctx.emit("export_citations", EVENT_STATE_DONE, done);
+        Ok(ctx.finish_ok(artifacts, Map::new(), Vec::new(), metadata))
+    }
 }
 
 impl Adapter for FetchAdapter {
@@ -696,9 +1378,15 @@ impl Adapter for FetchAdapter {
         match request.operation.as_str() {
             "fetch.search" => self.run_search(request, ctx),
             "fetch.fetch" => self.run_fetch(request, ctx),
+            "fetch.batch" => self.run_batch(request, ctx),
             "fetch.render_pdf" => self.run_render_pdf(request, ctx),
             "fetch.export_paperforge" => self.run_export_paperforge(request, ctx),
             "fetch.doctor" => self.run_doctor(request, ctx),
+            "fetch.jobs" => self.run_jobs(request, ctx),
+            "fetch.sessions" => self.run_sessions(request, ctx),
+            "fetch.unlock" => self.run_unlock(request, ctx),
+            "fetch.schools" => self.run_schools(request, ctx),
+            "fetch.export_citations" => self.run_export_citations(request, ctx),
             other => Err(SdkError::invalid(format!(
                 "unsupported operation `{other}` for fetch"
             ))),
@@ -706,8 +1394,146 @@ impl Adapter for FetchAdapter {
     }
 }
 
+fn probe_root_help_text(command: &ToolCommand) -> String {
+    let mut process = command.command();
+    process.arg("--help");
+    match run_capture(&mut process, None, Some(Duration::from_secs(5)), &[]) {
+        Ok((output, stdout)) => format!("{stdout}\n{}", output.stderr).to_ascii_lowercase(),
+        Err(_) => String::new(),
+    }
+}
+
+fn run_capture_with_cancel_stdin(
+    command: &mut std::process::Command,
+    cancel: Option<Arc<AtomicBool>>,
+    timeout: Option<Duration>,
+    cancel_stdin: bool,
+    envs: &[(String, String)],
+) -> Result<(ProcessOutput, String), SdkError> {
+    let mut lines = Vec::new();
+    let mut on_line = |line: &str| lines.push(line.to_string());
+    let output = run_process(command, cancel, timeout, cancel_stdin, envs, &mut on_line)?;
+    Ok((output, lines.join("\n")))
+}
+
+fn normalize_citation_format(
+    raw: &str,
+) -> Result<(&'static str, &'static str, &'static str), SdkError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bib" | "bibtex" => Ok(("bib", "bib", "application/x-bibtex")),
+        "ris" => Ok(("ris", "ris", "application/x-research-info-systems")),
+        "csl" | "csl-json" | "csljson" | "json" => {
+            Ok(("csl", "json", "application/vnd.citationstyles.csl+json"))
+        }
+        "enw" | "endnote" => Ok(("enw", "enw", "application/x-endnote-refer")),
+        other => Err(SdkError::invalid(format!(
+            "option `format` must be one of: bib, ris, csl, enw (got `{other}`)"
+        ))),
+    }
+}
+
+fn finalize_paper_results(
+    ctx: &mut RunContext<'_>,
+    stage: &str,
+    request: &ToolRequest,
+    results: Vec<Value>,
+    parse_warnings: Vec<String>,
+    mut extra_metadata: Map<String, Value>,
+) -> Result<RunResult, SdkError> {
+    let mut artifacts: Vec<Artifact> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut warnings = parse_warnings;
+    let mut success_count = 0usize;
+    let mut failed_statuses: Vec<String> = Vec::new();
+
+    for result in &results {
+        let status = result
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let success = SUCCESS_STATUSES.contains(&status.as_str());
+        if success {
+            success_count += 1;
+        } else {
+            failed_statuses.push(status.clone());
+            let label = fetch_label(result);
+            let message = result.get("message").and_then(Value::as_str).unwrap_or("");
+            warnings.push(format!(
+                "{label}: {status}{}{}",
+                if message.is_empty() { "" } else { " — " },
+                message
+            ));
+        }
+        push_fetch_result_artifacts(result, &mut artifacts, &mut seen)?;
+    }
+
+    let total = results.len();
+    let failed_count = total.saturating_sub(success_count);
+    let mut metadata = Map::new();
+    metadata.insert("results".to_string(), Value::Array(results.clone()));
+    metadata.insert("total".to_string(), Value::from(total as u64));
+    metadata.insert("succeeded".to_string(), Value::from(success_count as u64));
+    metadata.insert("failed".to_string(), Value::from(failed_count as u64));
+    if let Some(output_dir) = request.output_dir.as_deref() {
+        metadata.insert(
+            "output_dir".to_string(),
+            Value::String(output_dir.to_string_lossy().into_owned()),
+        );
+    }
+    metadata.append(&mut extra_metadata);
+
+    let mut done = Map::new();
+    done.insert("total".to_string(), Value::from(total as u64));
+    done.insert("succeeded".to_string(), Value::from(success_count as u64));
+    done.insert("failed".to_string(), Value::from(failed_count as u64));
+
+    if total == 0 {
+        let error = ErrorInfo::new("provider_error", "paperforge-fetch returned no results")
+            .with_stage(stage);
+        ctx.emit(stage, EVENT_STATE_FAILED, done);
+        return Ok(ctx.finish(
+            STATUS_FAILED,
+            artifacts,
+            Map::new(),
+            warnings,
+            Some(error),
+            metadata,
+        ));
+    }
+    if success_count == total {
+        ctx.emit(stage, EVENT_STATE_DONE, done);
+        return Ok(ctx.finish_ok(artifacts, Map::new(), warnings, metadata));
+    }
+    if success_count > 0 {
+        ctx.emit(stage, EVENT_STATE_DONE, done);
+        return Ok(ctx.finish(
+            STATUS_PARTIAL,
+            artifacts,
+            Map::new(),
+            warnings,
+            None,
+            metadata,
+        ));
+    }
+
+    let first = &results[0];
+    let status = failed_statuses.first().map(String::as_str).unwrap_or("");
+    let mut error = fetch_failure_error(first, status);
+    error.stage = Some(stage.to_string());
+    ctx.emit(stage, EVENT_STATE_FAILED, done);
+    Ok(ctx.finish(
+        STATUS_FAILED,
+        artifacts,
+        Map::new(),
+        warnings,
+        Some(error),
+        metadata,
+    ))
+}
+
 fn check_process(operation: &str, output: ProcessOutput) -> Result<(), SdkError> {
-    if output.cancelled {
+    if output.cancelled || output.returncode == Some(130) {
         return Err(SdkError::Cancelled(format!("{operation} cancelled")));
     }
     if output.timed_out {
@@ -1029,7 +1855,7 @@ fn render_artifact(path: &Path, payload: &Map<String, Value>) -> Result<Artifact
 
 #[cfg(test)]
 mod tests {
-    use super::fetch_failure_error;
+    use super::{fetch_failure_error, normalize_citation_format};
     use serde_json::json;
 
     #[test]
@@ -1067,5 +1893,30 @@ mod tests {
             );
             assert_eq!(error.details["telemetry"]["latency_ms"], json!(12));
         }
+    }
+
+    #[test]
+    fn normalizes_citation_formats() {
+        assert_eq!(
+            normalize_citation_format("bib").unwrap(),
+            ("bib", "bib", "application/x-bibtex")
+        );
+        assert_eq!(
+            normalize_citation_format("bibtex").unwrap(),
+            ("bib", "bib", "application/x-bibtex")
+        );
+        assert_eq!(
+            normalize_citation_format("ris").unwrap(),
+            ("ris", "ris", "application/x-research-info-systems")
+        );
+        assert_eq!(
+            normalize_citation_format("csl-json").unwrap(),
+            ("csl", "json", "application/vnd.citationstyles.csl+json")
+        );
+        assert_eq!(
+            normalize_citation_format("endnote").unwrap(),
+            ("enw", "enw", "application/x-endnote-refer")
+        );
+        assert!(normalize_citation_format("yaml").is_err());
     }
 }
