@@ -1,0 +1,16 @@
+[package]
+name = "paperforge-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure, zero-network multi-format academic document normalization (JATS XML, publisher HTML, Markdown, format detection)"
+license.workspace = true
+repository.workspace = true
+keywords = ["paperforge", "jats", "html", "markdown", "academic"]
+categories = ["text-processing", "parsing", "science"]
+
+[dependencies]
+paperforge-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

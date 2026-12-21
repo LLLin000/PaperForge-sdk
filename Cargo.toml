@@ -5,17 +5,18 @@ members = [
     "crates/paperforge-sdk",
     "crates/paperforge-ground",
     "crates/paperforge-zotero",
+    "crates/paperforge-formats",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0"
 repository = "https://github.com/LLLin000/PaperForge-sdk"
 
 [workspace.dependencies]
-paperforge-protocol = { path = "crates/paperforge-protocol", version = "0.2.1" }
+paperforge-protocol = { path = "crates/paperforge-protocol", version = "0.3.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

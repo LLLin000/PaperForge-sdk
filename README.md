@@ -2,12 +2,12 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/protocol-0.1.0-blue.svg)](docs/protocol.md)
-[![SDK](https://img.shields.io/badge/sdk-0.2.0-green.svg)](Cargo.toml)
+[![SDK](https://img.shields.io/badge/sdk-0.3.0-green.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产物、错误与能力发现协议。
 
-- SDK 版本：`0.2.0`（Cargo Workspace：`paperforge-protocol`、`paperforge-sdk` + `EmbedAdapter`、`paperforge-ground`、`paperforge-zotero`）
+- SDK 版本：`0.3.0`（Cargo Workspace：`paperforge-protocol`、`paperforge-sdk` + `EmbedAdapter`、`paperforge-ground`、`paperforge-zotero`、`paperforge-formats`）
 - 协议版本：`0.1.0`
 - 工具版本独立：`ocr` / `trans` / `fetch` 各自上报自己的版本
 - 不依赖 OCR、PDF、翻译、网络库；只依赖 `serde` / `serde_json` / `sha2` / `hex` / `thiserror`
@@ -20,7 +20,7 @@ PaperForge 系列工具的**独立 Rust SDK**：统一的请求、事件、产�
 
 ```toml
 [dependencies]
-paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.0" }
+paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.3.0" }
 ```
 
 本地开发：
@@ -154,6 +154,8 @@ let result = PaperForgeClient::new().run(
 ```
 
 事件顺序号单调递增；`event_file` 写 JSONL。`paperforge-trans` 以及支持 `--cancel-stdin` 的 `paperforge-ocr parse`、`paperforge-fetch`（`fetch.fetch`、`fetch.batch`、`fetch.search`、`fetch.render_pdf`、`fetch.export_paperforge`）均通过 `--cancel-stdin` 优雅取消（退码 `130`），其余操作在超时/取消时终止子进程。
+
+从 `0.2.1` 升级至 `0.3.0`：保持协议版本 `0.1.0` 不变，新增零网络/零浏览器依赖的共享多格式学术文档归一化 crate **`paperforge-formats`**（支持 PDF/JATS XML/Publisher HTML/Markdown/PlainText 格式探测与 JATS XML、Publisher HTML、Markdown 统一归一化为 `NormalizedDocument` / `NormalizedBlock` / Clean Markdown，并提供 `to_document_ir` 桥接至 `paperforge-protocol::DocumentIR`）。
 
 从 `0.1.4` 升级至 `0.2.0`：仓库升级为 Cargo Workspace（`resolver = "2"`），保持协议版本 `0.1.0` 与 `paperforge-sdk` 全部公开 API 100% 向后兼容；拆出仅依赖 `serde` / `serde_json` 的 `paperforge-protocol`（并新增共享 IR DTO：`DocumentIR`、`DocumentBlock`、`BibItem`、`GroundingAnchor`、`AnnotationSidecar`、`RetrievalUnit`），在 `paperforge-sdk` 中新增 `EmbedAdapter`（支持 `embed.index` / `embed.search` / `embed.relations` / `embed.models` / `embed.doctor`），并纳入 `paperforge-ground`（证据定位/标注锚点）与 `paperforge-zotero`（Zotero SQLite / BBT 集成）工作区成员 crate。
 
