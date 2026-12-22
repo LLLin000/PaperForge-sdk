@@ -429,6 +429,50 @@ fn trans_render_writes_pdf_and_returns_summary_metrics() {
 }
 
 #[test]
+fn trans_translate_and_render_forward_font_preset() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping trans font_preset test");
+        return;
+    };
+    let temp = TempDir::new("trans-font-preset");
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let bundle_dir = temp.0.join("bundle");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    let cache_path = temp.0.join("trans-cache.zh.json");
+    write_dummy(&cache_path, br#"{"schema_version":1,"entries":{}}"#);
+    let out_dir = temp.0.join("out");
+
+    let tr_req = ToolRequest::trans_translate(&pdf, &out_dir)
+        .option("provider", "mock")
+        .option("layout_only", true)
+        .option("font_preset", "editorial_serif");
+    let tr_res = client.run(&tr_req, RunOptions::default());
+    assert_eq!(tr_res.status, STATUS_SUCCEEDED, "{:?}", tr_res.error);
+    let inv: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_dir.join("trans_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let idx = argv
+        .iter()
+        .position(|&a| a == "--font-preset")
+        .expect("expected --font-preset in translate argv");
+    assert_eq!(argv.get(idx + 1).copied(), Some("editorial_serif"));
+
+    let render_req = ToolRequest::trans_render(&pdf, &bundle_dir, &cache_path, &out_dir)
+        .option("font_preset", "modern_sans");
+    let render_res = client.run(&render_req, RunOptions::default());
+    assert_eq!(render_res.status, STATUS_SUCCEEDED, "{:?}", render_res.error);
+    assert_eq!(render_res.metadata["font_preset"], "modern_sans");
+}
+
+#[test]
 fn fetch_search_can_write_search_results_artifact() {
     let Some(client) = fake_client() else {
         eprintln!("python not available; skipping fetch search test");

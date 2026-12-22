@@ -256,6 +256,7 @@ Options:
 - `bundle_dir` (reuse OCR bundle)
 - `glossary`: path string or JSON object (object is written to a temporary file and removed)
 - `font_path` (alias `font`)
+- `font_preset`: optional Chinese typography preset (`medium_serif` default, `editorial_serif`, `classic_song`, `modern_sans`)
 - `cache_in`: optional existing translation cache JSON path (canonical envelope or legacy flat `.translation_cache.json`) pre-loaded for crash-safe resume
 - `cache_out`: optional path for canonical compact translation cache JSON (`schema_version = 1`, zero secrets); when set, skips writing duplicate `.translation_cache.json`
 - `layout_only`, `preview`, `preview_pages`
@@ -277,7 +278,7 @@ Progress is mapped to stages:
 Pure in-memory PDF render from an existing PaperForge-ocr bundle and translation cache
 JSON. Performs zero network calls, zero LLM calls, and zero extra disk writes.
 
-Invokes `paperforge-trans render <pdf> -b <bundle> --cache <cache> -o <output_pdf> --json [--from ...] [--to ...] [--font ...] [--glossary ...] [--provider ...] [--model ...]`.
+Invokes `paperforge-trans render <pdf> -b <bundle> --cache <cache> -o <output_pdf> --json [--from ...] [--to ...] [--font ...] [--font-preset ...] [--glossary ...] [--provider ...] [--model ...]`.
 
 Input: `input.path` (or `input.pdf`) source PDF.
 Output: `output_dir` (defaults target PDF to `<output_dir>/rendered.pdf`) or option `output_pdf` (alias `output`).
@@ -288,6 +289,7 @@ Options:
 - `output_pdf` (alias `output`): target PDF path (optional when `output_dir` is set)
 - `source_lang`, `target_lang`
 - `font_path` (alias `font`)
+- `font_preset`: optional Chinese typography preset (`medium_serif` default, `editorial_serif`, `classic_song`, `modern_sans`)
 - `glossary`: path string or JSON object (object is written to a temporary file and removed)
 - `provider`, `model`: optional hints for resolving legacy flat cache keys
 

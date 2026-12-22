@@ -31,6 +31,7 @@ const TRANS_RENDER_OPTIONS: &[&str] = &[
     "target_lang",
     "font_path",
     "font",
+    "font_preset",
     "glossary",
     "provider",
     "model",
@@ -51,6 +52,7 @@ const TRANS_OPTIONS: &[&str] = &[
     "glossary",
     "font_path",
     "font",
+    "font_preset",
     "cache_in",
     "cache_out",
     "layout_only",
@@ -163,6 +165,7 @@ impl TransAdapter {
         let preview = opt_bool(&request.options, "preview")?;
         let preview_pages = opt_page_list(&request.options, "preview_pages")?;
         let font_path = opt_alias_string(&request.options, "font_path", "font")?.map(PathBuf::from);
+        let font_preset = opt_string(&request.options, "font_preset")?;
 
         let mut envs: Vec<(String, String)> = Vec::new();
         if let Some(key) = api_key.as_deref() {
@@ -250,6 +253,9 @@ impl TransAdapter {
         }
         if let Some(font) = font_path.as_deref() {
             command.arg("--font").arg(font);
+        }
+        if let Some(preset) = font_preset.as_deref() {
+            command.arg("--font-preset").arg(preset);
         }
         if let Some(path) = cache_in.as_deref() {
             command.arg("--cache-in").arg(path);
@@ -536,6 +542,7 @@ impl TransAdapter {
         let source_lang = opt_string(&request.options, "source_lang")?;
         let target_lang = opt_string(&request.options, "target_lang")?;
         let font_path = opt_alias_string(&request.options, "font_path", "font")?.map(PathBuf::from);
+        let font_preset = opt_string(&request.options, "font_preset")?;
         let provider = opt_string(&request.options, "provider")?;
         let model = opt_string(&request.options, "model")?;
         let glossary_path = resolve_glossary_path(
@@ -587,6 +594,9 @@ impl TransAdapter {
         }
         if let Some(font) = font_path.as_deref() {
             command.arg("--font").arg(font);
+        }
+        if let Some(preset) = font_preset.as_deref() {
+            command.arg("--font-preset").arg(preset);
         }
         if let Some((path, _guard)) = glossary_path.as_ref() {
             command.arg("--glossary").arg(path);

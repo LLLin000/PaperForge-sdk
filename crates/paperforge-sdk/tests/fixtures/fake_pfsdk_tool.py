@@ -244,6 +244,7 @@ def trans(tool: str, args: list[str]) -> int:
                         "cache_misses": cache_missing,
                         "lines": 4,
                         "duration_ms": 7,
+                        "font_preset": arg_value(args, "--font-preset"),
                         "warnings": ["synthetic render warning"] if cache_missing else [],
                     }
                 ),
