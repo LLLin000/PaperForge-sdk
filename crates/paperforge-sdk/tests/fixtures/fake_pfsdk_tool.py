@@ -206,6 +206,52 @@ def trans(tool: str, args: list[str]) -> int:
             flush=True,
         )
         return 0
+    if args and args[0] == "render":
+        if has_flag(args, "--stdout") and has_flag(args, "--json"):
+            print("error: the argument '--stdout' cannot be used with '--json'", file=sys.stderr)
+            return 2
+        pdf = Path(args[1])
+        if not pdf.is_file():
+            print(f"error: PDF file not found: {pdf}", file=sys.stderr)
+            return 1
+        cache_path = Path(arg_value(args, "--cache", "") or "")
+        if not cache_path.is_file():
+            print(f"error: cache file not found: {cache_path}", file=sys.stderr)
+            return 1
+        cache_missing = 1 if "missing" in cache_path.name else 0
+        payload_bytes = b"%PDF-1.4 fake rendered\n%%EOF\n"
+        if has_flag(args, "--stdout"):
+            sys.stdout.buffer.write(payload_bytes)
+            sys.stdout.buffer.flush()
+            return 0
+        out_pdf = Path(arg_value(args, "-o") or arg_value(args, "--output") or "rendered.pdf")
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(payload_bytes)
+        if cache_missing:
+            print(f"warning: render cache missed {cache_missing} unit(s)", file=sys.stderr)
+        if has_flag(args, "--json"):
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "doc_id": "fake-doc",
+                        "output_pdf": str(out_pdf),
+                        "bytes": len(payload_bytes),
+                        "pages": 1,
+                        "units": 2,
+                        "cache_hit": 2 - cache_missing,
+                        "cache_missing": cache_missing,
+                        "cache_misses": cache_missing,
+                        "lines": 4,
+                        "duration_ms": 7,
+                        "warnings": ["synthetic render warning"] if cache_missing else [],
+                    }
+                ),
+                flush=True,
+            )
+        else:
+            print(f"doc=fake-doc pages=1 bytes={len(payload_bytes)} out={out_pdf}", flush=True)
+        return 0
     if not args or args[0] != "translate":
         print("unknown trans command", file=sys.stderr)
         return 2
@@ -238,6 +284,25 @@ def trans(tool: str, args: list[str]) -> int:
     )
     layout_only = has_flag(args, "--layout-only")
     no_preview = has_flag(args, "--no-preview")
+    cache_out = arg_value(args, "--cache-out")
+    if cache_out is not None:
+        cache_out_path = Path(cache_out)
+        cache_out_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_out_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "source_lang": arg_value(args, "--from", "en"),
+                    "target_lang": arg_value(args, "--to", "zh"),
+                    "model": "mock",
+                    "provider": "mock",
+                    "source_pdf_sha256": "0" * 64,
+                    "updated_at": 1700000000,
+                    "entries": {"k1": "v1"},
+                }
+            ),
+            encoding="utf-8",
+        )
     emit({"event": "ocr_start", "provider": "fake", "bundle_dir": str(output_dir / "ocr_bundle")})
     emit({"event": "ocr_done", "provider": "fake", "pages": 1})
     emit({"event": "layout_done", "pages": 1, "frames": 1})

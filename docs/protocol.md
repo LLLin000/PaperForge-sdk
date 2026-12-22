@@ -103,6 +103,7 @@ Standard roles:
 | `markdown` | Exported `fulltext.md` |
 | `layout_json` | Translation layout skeleton JSON |
 | `translation_json` | Translation units/typesetting output JSON |
+| `translation_cache` | Canonical compact translation cache envelope (`schema_version = 1`, zero secrets) |
 | `translated_pdf` | Final translated PDF |
 | `preview_png` | Rendered preview image (one artifact per page) |
 | `paperforge_bundle` | Exported fetch PaperForge bundle directory |
@@ -255,17 +256,55 @@ Options:
 - `bundle_dir` (reuse OCR bundle)
 - `glossary`: path string or JSON object (object is written to a temporary file and removed)
 - `font_path` (alias `font`)
+- `cache_in`: optional existing translation cache JSON path (canonical envelope or legacy flat `.translation_cache.json`) pre-loaded for crash-safe resume
+- `cache_out`: optional path for canonical compact translation cache JSON (`schema_version = 1`, zero secrets); when set, skips writing duplicate `.translation_cache.json`
 - `layout_only`, `preview`, `preview_pages`
 
-Artifacts: `translated_pdf`, `layout_json`, `translation_json`, `preview_png` (per page),
+Artifacts: `translated_pdf`, `layout_json`, `translation_json`, `translation_cache`
+(when `cache_out` is requested and produced), `preview_png` (per page),
 `document_bundle` when a bundle is present. `metadata.bundle_dir` comes from the actual
 `bundle_dir` field in `translation.json` when present (auto-OCR may rename the default
 bundle directory to `ocr_bundle_<hash>`), falling back to the requested bundle/output path.
+When `cache_out` is produced, `metadata.cache_out` holds its absolute path.
 Warnings come from `translation.json` and `overflow`. If `translated.pdf` is missing
 while not in `layout_only`, status is `partial`.
 
 Progress is mapped to stages:
 `ocr`, `layout`, `translate`, `typeset`, `compose`, `preview`, `artifacts`.
+
+#### `trans.render`
+
+Pure in-memory PDF render from an existing PaperForge-ocr bundle and translation cache
+JSON. Performs zero network calls, zero LLM calls, and zero extra disk writes.
+
+Invokes `paperforge-trans render <pdf> -b <bundle> --cache <cache> -o <output_pdf> --json [--from ...] [--to ...] [--font ...] [--glossary ...] [--provider ...] [--model ...]`.
+
+Input: `input.path` (or `input.pdf`) source PDF.
+Output: `output_dir` (defaults target PDF to `<output_dir>/rendered.pdf`) or option `output_pdf` (alias `output`).
+
+Options:
+- `bundle_dir` (alias `bundle`, also accepted in `input`): existing OCR bundle directory (required)
+- `cache` (alias `cache_path`, also accepted in `input`): canonical or legacy flat translation cache JSON path (required)
+- `output_pdf` (alias `output`): target PDF path (optional when `output_dir` is set)
+- `source_lang`, `target_lang`
+- `font_path` (alias `font`)
+- `glossary`: path string or JSON object (object is written to a temporary file and removed)
+- `provider`, `model`: optional hints for resolving legacy flat cache keys
+
+Artifacts: `translated_pdf` (`application/pdf`).
+Metadata contains the CLI JSON summary (`ok`, `doc_id`, `output_pdf`, `bytes`, `pages`,
+`units`, `cache_hit`, `cache_missing`, `cache_misses`, `lines`, `duration_ms`,
+`warnings`) plus `bundle_dir` and `cache`.
+Metrics contain `duration_ms`, `tool_total_ms`, `bytes`, `pages`, `cache_hit`, and
+`cache_missing`.
+If `cache_missing > 0`, a warning is added noting fallback to source text. If the CLI
+exits 0 without creating the target PDF, status is `partial`.
+
+Progress events use stage `render` (`started`, `done`, or `failed`).
+
+Direct CLI callers may pass `--stdout` instead of `-o <output_pdf> --json` to stream
+raw `%PDF-` bytes strictly on stdout with warnings/errors strictly on stderr. Passing
+`--stdout` and `--json` together fails cleanly with exit code `2`.
 
 #### `trans.doctor`
 
@@ -498,6 +537,13 @@ The SDK never stores credentials and does not impose a global config file:
   written to event files, `argv` (on supporting CLIs), or result metadata by the SDK.
 
 ## 7. Versioning, compatibility, and migration
+
+### Release `0.3.0+` (additive, protocol `0.1.0` unchanged)
+
+- **Scheme A `trans` surface**: added optional `cache_in` / `cache_out` forwarding and
+  the `translation_cache` artifact role on `trans.translate`, plus the additive
+  `trans.render` operation (`ToolRequest::trans_render`) for zero-network,
+  cache-backed PDF rendering via `paperforge-trans render -o <out_pdf> --json`.
 
 ### Release `0.2.0` (Cargo workspace split, protocol `0.1.0` unchanged)
 

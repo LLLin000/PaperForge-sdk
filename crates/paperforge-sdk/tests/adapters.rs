@@ -104,6 +104,9 @@ fn capabilities_report_independent_tool_versions() {
         .contains(&"trans.translate".to_string()));
     assert!(capabilities["trans"]
         .operations
+        .contains(&"trans.render".to_string()));
+    assert!(capabilities["trans"]
+        .operations
         .contains(&"trans.doctor".to_string()));
     for op in [
         "fetch.search",
@@ -290,6 +293,139 @@ fn trans_passes_api_key_via_env_and_uses_result_bundle_dir() {
         std::fs::read_to_string(output_dir.join("env_api_key.txt")).unwrap(),
         "sdk-secret-test"
     );
+}
+
+#[test]
+fn trans_translate_forwards_cache_in_out_and_surfaces_artifact() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping trans cache test");
+        return;
+    };
+    let temp = TempDir::new("trans-cache-io");
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let output_dir = temp.0.join("out");
+    let cache_in = temp.0.join("cache_in.json");
+    write_dummy(&cache_in, b"{}");
+    let cache_out = temp.0.join("trans-cache.zh.json");
+
+    let request = ToolRequest::trans_translate(&pdf, &output_dir)
+        .option("provider", "mock")
+        .option("layout_only", true)
+        .option("cache_in", cache_in.to_string_lossy().into_owned())
+        .option("cache_out", cache_out.to_string_lossy().into_owned());
+    let result = client.run(&request, RunOptions::default());
+    assert_eq!(result.status, STATUS_SUCCEEDED, "{:?}", result.error);
+
+    let inv: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(output_dir.join("trans_invocation.json")).unwrap(),
+    )
+    .unwrap();
+    let argv: Vec<&str> = inv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(argv.contains(&"--cache-in"), "argv: {argv:?}");
+    assert!(argv.contains(&"--cache-out"), "argv: {argv:?}");
+    let cache_artifact = result
+        .artifact("translation_cache")
+        .expect("expected translation_cache artifact");
+    assert_eq!(cache_artifact.media_type, "application/json");
+    assert_eq!(cache_artifact.path, cache_out);
+    assert!(result.metadata["cache_out"].as_str().is_some());
+    assert!(result.artifact("translated_pdf").is_none());
+
+    // Missing cache_in fails early with not_found.
+    let missing_req = ToolRequest::trans_translate(&pdf, &output_dir)
+        .option("cache_in", temp.0.join("does_not_exist.json").to_string_lossy().into_owned());
+    let missing = client.run(&missing_req, RunOptions::default());
+    assert_eq!(missing.status, STATUS_FAILED);
+    assert_eq!(missing.error.as_ref().unwrap().code, "not_found");
+}
+
+#[test]
+fn trans_render_writes_pdf_and_returns_summary_metrics() {
+    let Some(client) = fake_client() else {
+        eprintln!("python not available; skipping trans render test");
+        return;
+    };
+    let temp = TempDir::new("trans-render");
+    let pdf = temp.0.join("paper.pdf");
+    write_dummy(&pdf, b"%PDF-1.4 fake");
+    let bundle_dir = temp.0.join("bundle");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    let cache_path = temp.0.join("trans-cache.zh.json");
+    write_dummy(&cache_path, br#"{"schema_version":1,"entries":{}}"#);
+    let out_dir = temp.0.join("render_out");
+
+    let mut events: Vec<Event> = Vec::new();
+    let mut callback = |event: &Event| events.push(event.clone());
+    let request = ToolRequest::trans_render(&pdf, &bundle_dir, &cache_path, &out_dir)
+        .option("source_lang", "en")
+        .option("target_lang", "zh")
+        .option("provider", "mock");
+    let result = client.run(&request, RunOptions::default().on_event(&mut callback));
+    drop(callback);
+    assert_eq!(result.status, STATUS_SUCCEEDED, "{:?}", result.error);
+    assert_eq!(result.tool, "trans");
+    let pdf_artifact = result
+        .artifact("translated_pdf")
+        .expect("expected translated_pdf artifact");
+    assert_eq!(pdf_artifact.media_type, "application/pdf");
+    assert_eq!(pdf_artifact.path, out_dir.join("rendered.pdf"));
+    assert_eq!(result.metadata["ok"], true);
+    assert_eq!(result.metadata["pages"], 1);
+    assert_eq!(result.metadata["cache_hit"], 2);
+    assert_eq!(result.metadata["cache_missing"], 0);
+    assert_eq!(result.metrics["tool_total_ms"], 7);
+    assert_eq!(result.metrics["pages"], 1);
+    assert!(events
+        .iter()
+        .any(|event| event.stage == "render" && event.state == "started"));
+    assert!(events
+        .iter()
+        .any(|event| event.stage == "render" && event.state == "done"));
+
+    // Cache miss surfaces warning cleanly.
+    let miss_cache = temp.0.join("missing_cache.json");
+    write_dummy(&miss_cache, br#"{"schema_version":1,"entries":{}}"#);
+    let explicit_pdf = temp.0.join("custom.pdf");
+    let miss_req = ToolRequest::new("trans.render")
+        .input_path(&pdf)
+        .option("bundle_dir", bundle_dir.to_string_lossy().into_owned())
+        .option("cache", miss_cache.to_string_lossy().into_owned())
+        .option("output_pdf", explicit_pdf.to_string_lossy().into_owned());
+    let miss_res = client.run(&miss_req, RunOptions::default());
+    assert_eq!(miss_res.status, STATUS_SUCCEEDED, "{:?}", miss_res.error);
+    assert_eq!(miss_res.metadata["cache_missing"], 1);
+    assert_eq!(miss_res.artifact("translated_pdf").unwrap().path, explicit_pdf);
+    assert!(miss_res
+        .warnings
+        .iter()
+        .any(|w| w.contains("missed 1 unit(s)")));
+
+    // Unknown option and missing bundle/cache map to invalid_input / not_found.
+    let bad_opt = client.run(
+        &ToolRequest::trans_render(&pdf, &bundle_dir, &cache_path, &out_dir)
+            .option("bogus_flag", true),
+        RunOptions::default(),
+    );
+    assert_eq!(bad_opt.status, STATUS_FAILED);
+    assert_eq!(bad_opt.error.as_ref().unwrap().code, "invalid_input");
+
+    let missing_cache = client.run(
+        &ToolRequest::trans_render(
+            &pdf,
+            &bundle_dir,
+            temp.0.join("nope.json"),
+            &out_dir,
+        ),
+        RunOptions::default(),
+    );
+    assert_eq!(missing_cache.status, STATUS_FAILED);
+    assert_eq!(missing_cache.error.as_ref().unwrap().code, "not_found");
 }
 
 #[test]

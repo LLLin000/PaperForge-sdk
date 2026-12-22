@@ -273,6 +273,22 @@ impl ToolRequest {
             .output_dir(output_dir)
     }
 
+    pub fn trans_render(
+        pdf: impl AsRef<Path>,
+        bundle_dir: impl AsRef<Path>,
+        cache_path: impl AsRef<Path>,
+        output_dir: impl AsRef<Path>,
+    ) -> Self {
+        Self::new("trans.render")
+            .input_path(pdf)
+            .output_dir(output_dir)
+            .option(
+                "bundle_dir",
+                bundle_dir.as_ref().to_string_lossy().into_owned(),
+            )
+            .option("cache", cache_path.as_ref().to_string_lossy().into_owned())
+    }
+
     pub fn fetch_search(query: impl Into<String>) -> Self {
         Self::new("fetch.search").input_string("query", query)
     }
