@@ -626,16 +626,14 @@ impl TransAdapter {
             return Err(process_failure("trans.render", output));
         }
 
-        let summary: Value = serde_json::from_str(stdout.trim())
-            .map_err(|error| SdkError::internal(format!("trans.render returned invalid JSON: {error}")))?;
+        let summary: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
+            SdkError::internal(format!("trans.render returned invalid JSON: {error}"))
+        })?;
         let mut metadata = summary
             .as_object()
             .ok_or_else(|| SdkError::internal("trans.render response must be a JSON object"))?
             .clone();
-        let ok = metadata
-            .get("ok")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let ok = metadata.get("ok").and_then(Value::as_bool).unwrap_or(true);
 
         let resolved_out = metadata
             .get("output_pdf")

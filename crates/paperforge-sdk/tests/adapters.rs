@@ -338,8 +338,13 @@ fn trans_translate_forwards_cache_in_out_and_surfaces_artifact() {
     assert!(result.artifact("translated_pdf").is_none());
 
     // Missing cache_in fails early with not_found.
-    let missing_req = ToolRequest::trans_translate(&pdf, &output_dir)
-        .option("cache_in", temp.0.join("does_not_exist.json").to_string_lossy().into_owned());
+    let missing_req = ToolRequest::trans_translate(&pdf, &output_dir).option(
+        "cache_in",
+        temp.0
+            .join("does_not_exist.json")
+            .to_string_lossy()
+            .into_owned(),
+    );
     let missing = client.run(&missing_req, RunOptions::default());
     assert_eq!(missing.status, STATUS_FAILED);
     assert_eq!(missing.error.as_ref().unwrap().code, "not_found");
@@ -400,7 +405,10 @@ fn trans_render_writes_pdf_and_returns_summary_metrics() {
     let miss_res = client.run(&miss_req, RunOptions::default());
     assert_eq!(miss_res.status, STATUS_SUCCEEDED, "{:?}", miss_res.error);
     assert_eq!(miss_res.metadata["cache_missing"], 1);
-    assert_eq!(miss_res.artifact("translated_pdf").unwrap().path, explicit_pdf);
+    assert_eq!(
+        miss_res.artifact("translated_pdf").unwrap().path,
+        explicit_pdf
+    );
     assert!(miss_res
         .warnings
         .iter()
@@ -416,12 +424,7 @@ fn trans_render_writes_pdf_and_returns_summary_metrics() {
     assert_eq!(bad_opt.error.as_ref().unwrap().code, "invalid_input");
 
     let missing_cache = client.run(
-        &ToolRequest::trans_render(
-            &pdf,
-            &bundle_dir,
-            temp.0.join("nope.json"),
-            &out_dir,
-        ),
+        &ToolRequest::trans_render(&pdf, &bundle_dir, temp.0.join("nope.json"), &out_dir),
         RunOptions::default(),
     );
     assert_eq!(missing_cache.status, STATUS_FAILED);
@@ -449,10 +452,9 @@ fn trans_translate_and_render_forward_font_preset() {
         .option("font_preset", "editorial_serif");
     let tr_res = client.run(&tr_req, RunOptions::default());
     assert_eq!(tr_res.status, STATUS_SUCCEEDED, "{:?}", tr_res.error);
-    let inv: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(out_dir.join("trans_invocation.json")).unwrap(),
-    )
-    .unwrap();
+    let inv: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("trans_invocation.json")).unwrap())
+            .unwrap();
     let argv: Vec<&str> = inv["argv"]
         .as_array()
         .unwrap()
@@ -468,7 +470,11 @@ fn trans_translate_and_render_forward_font_preset() {
     let render_req = ToolRequest::trans_render(&pdf, &bundle_dir, &cache_path, &out_dir)
         .option("font_preset", "modern_sans");
     let render_res = client.run(&render_req, RunOptions::default());
-    assert_eq!(render_res.status, STATUS_SUCCEEDED, "{:?}", render_res.error);
+    assert_eq!(
+        render_res.status, STATUS_SUCCEEDED,
+        "{:?}",
+        render_res.error
+    );
     assert_eq!(render_res.metadata["font_preset"], "modern_sans");
 }
 
