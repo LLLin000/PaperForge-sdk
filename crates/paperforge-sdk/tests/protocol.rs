@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 #[test]
 fn versions_are_independent() {
-    assert_eq!(SDK_VERSION, "0.3.0");
+    assert_eq!(SDK_VERSION, "0.3.1");
     assert_eq!(PROTOCOL_VERSION, "0.1.0");
 }
 

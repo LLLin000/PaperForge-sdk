@@ -2,7 +2,7 @@
 //!
 //! The crate is a thin, zero-tool-dependency client over the stable CLI/JSON
 //! boundaries of PaperForge-ocr, PaperForge-trans, and PaperForge-fetch.
-//! The SDK version (`0.3.0`) and the protocol version (`0.1.0`) are independent
+//! The SDK version (`0.3.1`) and the protocol version (`0.1.0`) are independent
 //! from each tool's own version; every capability/result reports the tool
 //! version that handled the request.
 

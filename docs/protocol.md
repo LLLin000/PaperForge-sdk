@@ -540,7 +540,7 @@ The SDK never stores credentials and does not impose a global config file:
 
 ## 7. Versioning, compatibility, and migration
 
-### Release `0.3.0+` (additive, protocol `0.1.0` unchanged)
+### Release `0.3.1` (additive, protocol `0.1.0` unchanged)
 
 - **Scheme A `trans` surface**: added optional `cache_in` / `cache_out` forwarding and
   the `translation_cache` artifact role on `trans.translate`, plus the additive
